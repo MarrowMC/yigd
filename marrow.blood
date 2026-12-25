@@ -3,10 +3,10 @@
 Mod {
     id: "yigd"
     name: "You're in Grave Danger (Unofficial Marrow Port)"
-    version: "0.0.1"
+    version: "0.0.2"
     description: "Stores your items and XP in a safe, customizable gravestone on death with 3D rendering, Soulbound, Death Sight, Death Scroll, Grave Key, Grave Compass, and recovery GUIs. Unofficial Marrow port of B1n-ry/Youre-in-grave-danger."
     side: .Both
-    sdk: "^0.3.7"
+    sdk: "^0.3.8"
     mc: ["26.4.1"]
     license: "MIT"
     authors: ["MarrowMC", "B1n_ry (upstream)"]
@@ -16,6 +16,7 @@ Mod {
     icon: "assets/yigd/textures/gui/unclaimed_grave.png"
     namespaces: ["yigd"]
     has_config_screen: true
+    include_c_tags: true
     caps: [.Render, .WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
     hooks: [
         .Init,
