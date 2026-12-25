@@ -1,0 +1,1482 @@
+namespace yigd
+
+// Pure, deterministic, zero-host-dependency simulation engine for `yigd`:
+//   - Drop-rule resolution & `GraveOverrideAreas`
+//   - `itemLoss` (stack or single-item, weighted or uniform, zero-void/zero-dupe)
+//   - Curse of Binding extraction & `GRAVE`/`INVENTORY` merge with strict conservation
+//   - Claim / rob / key / shovel authorization & atomic `UNCLAIMED -> CLAIMED`
+//   - Safe grave placement search (void, top-Y, End portal, graveyard, Manhattan passes, never overwrites protected/BE blocks)
+//   - Closest unclaimed grave search for Grave Compass
+//   - `DeathInfoStore` backup retention, eviction, delete, whitelist/blacklist, priorities
+//   - Glowing-outline visibility predicate (`@budget(max_heap_allocs: 0)`)
+//   - Per-player `NetC2s` rate limiter (`@budget(max_heap_allocs: 0)`)
+//   - Vanilla damage-type death-message & `msgId` mapper
+
+/// Maximum `NetC2s` packets accepted per player per 20-tick window.
+pub const RATE_LIMIT_MAX_PER_SEC: u16 = 24u16
+
+/// Sliding-window length in server ticks (`1` second).
+pub const RATE_LIMIT_WINDOW_TICKS: u64 = 20u64
+
+/// Bitmask filter selecting which `DropRule` categories to include in a view/restore/rob.
+@derive(Copy, Eq)
+pub struct DropRuleFilter {
+    /// Include `DropRule.PutInGrave`.
+    pub in_grave: bool
+    /// Include `DropRule.Destroy`.
+    pub deleted: bool
+    /// Include `DropRule.Keep`.
+    pub kept: bool
+    /// Include `DropRule.Drop`.
+    pub dropped: bool
+}
+
+/// Returns a filter matching only `DropRule.PutInGrave`.
+@budget(max_heap_allocs: 0)
+pub fn filter_grave_only() -> DropRuleFilter {
+    DropRuleFilter { in_grave: true, deleted: false, kept: false, dropped: false }
+}
+
+/// Returns `true` when `f` matches `r`.
+@budget(max_heap_allocs: 0)
+pub fn filter_matches(f: DropRuleFilter, r: DropRule) -> bool {
+    match r {
+        .PutInGrave => f.in_grave,
+        .Destroy => f.deleted,
+        .Keep => f.kept,
+        .Drop => f.dropped,
+    }
+}
+
+/// Packs `DropRuleFilter` into 4 low bits.
+@budget(max_heap_allocs: 0)
+pub fn filter_to_u8(f: DropRuleFilter) -> u8 {
+    (if f.in_grave { 1u8 } else { 0u8 })
+        | (if f.deleted { 2u8 } else { 0u8 })
+        | (if f.kept { 4u8 } else { 0u8 })
+        | (if f.dropped { 8u8 } else { 0u8 })
+}
+
+/// Unpacks `DropRuleFilter` from 4 low bits (rejects unknown upper bits).
+@budget(max_heap_allocs: 0)
+pub fn filter_from_u8(v: u8) -> Option<DropRuleFilter> {
+    if (v & 0xF0u8) != 0u8 {
+        return .None
+    }
+    .Some(DropRuleFilter {
+        in_grave: (v & 1u8) != 0u8
+        deleted: (v & 2u8) != 0u8
+        kept: (v & 4u8) != 0u8
+        dropped: (v & 8u8) != 0u8
+    })
+}
+
+/// Reason a claim attempt was rejected.
+@derive(Copy, Eq)
+pub enum ClaimDenyReason {
+    /// Allowed.
+    None
+    /// Grave is already `Claimed` or `Destroyed`.
+    NotUnclaimed
+    /// Claiming player is dead or dying.
+    PlayerDead
+    /// `graveKeys.required` is `true` and held item is not a matching key.
+    MissingKey
+    /// `requireShovelToLoot` is `true` and held item is not in `#minecraft:shovels`.
+    MissingShovel
+    /// Grave belongs to someone else, is locked, and robbing is disabled.
+    RobbingDisabled
+    /// Grave belongs to someone else, is locked, and the robbing timer has not elapsed.
+    RobTooEarly
+}
+
+/// Structured result of `evaluate_claim`.
+@derive(Copy, Eq)
+pub struct ClaimDecision {
+    /// `true` when the claim is permitted.
+    pub allowed: bool
+    /// `true` when 1 held `yigd:grave_key` must be consumed.
+    pub consume_key: bool
+    /// `true` when the claimer is not the grave owner.
+    pub is_robbery: bool
+    /// Rejection reason when `!allowed`.
+    pub reason: ClaimDenyReason
+    /// Seconds remaining before robbing is allowed (when `reason == .RobTooEarly`).
+    pub remaining_secs: i64
+}
+
+/// Result of resolving a single item's `DropRule`.
+@derive(Copy, Eq)
+pub struct ResolvedRule {
+    /// Final drop rule.
+    pub rule: DropRule
+    /// `true` if `Botania_keepIvy` triggered and should be stripped from `custom_data`.
+    pub strip_keep_ivy: bool
+    /// `true` if `loseSoulboundLevelOnDeath` should decrement/remove `yigd:soulbound`.
+    pub decrement_soulbound: bool
+}
+
+/// Result of merging a grave (or respawn) inventory with a player's current inventory.
+pub struct MergeOutcome {
+    /// Resulting 41-slot vanilla inventory (`0..36` main, `36..40` armor, `40` offhand).
+    pub slots: Vec<StoredStack>
+    /// Modded-inventory entries to attempt restoring via their compat service.
+    pub compat_to_restore: Vec<CompatSlotEntry>
+    /// Overflow stacks that did not fit in `slots` and must be dropped in-world.
+    pub overflow: Vec<StoredStack>
+}
+
+/// Outcome of `store_delete_grave`.
+@derive(Copy, Eq)
+pub enum DeleteOutcome {
+    /// Grave UUID not found.
+    NotFound
+    /// Removed from store; no physical block was present.
+    RemovedNoBlock
+    /// Removed from store; caller should remove the physical block at the returned record's position.
+    RemovedHadBlock
+}
+
+/// Optional world-border rectangle (inclusive block coordinates).
+@derive(Copy, Eq)
+pub struct BorderBounds {
+    /// Minimum X.
+    pub min_x: i32
+    /// Maximum X.
+    pub max_x: i32
+    /// Minimum Z.
+    pub min_z: i32
+    /// Maximum Z.
+    pub max_z: i32
+}
+
+/// Per-block facts passed into the pure placement predicate.
+@derive(Copy, Eq)
+pub struct CellProbe {
+    /// `true` when the block is inside a loaded chunk and valid build height.
+    pub loaded: bool
+    /// `true` when the block is air.
+    pub is_air: bool
+    /// `true` when the block matches `#yigd:replace_soft_whitelist` (or `BLOCK_REPLACEABLE`).
+    pub is_soft_replaceable: bool
+    /// `true` when the block matches `#yigd:keep_strict_blacklist`.
+    pub is_strict_blacklisted: bool
+    /// `true` when the block is indestructible (`hardness < 0`), a portal, bedrock, or another `yigd:grave`.
+    pub is_hard_protected: bool
+    /// `true` when the block has a block entity (chests, furnaces, shulkers, signs, etc.).
+    pub has_block_entity: bool
+    /// `true` when the block is a water source (sets `waterlogged=true`).
+    pub is_water_source: bool
+}
+
+/// Outcome of `can_place_grave_at`.
+@budget(max_heap_allocs: 0)
+pub fn can_place_grave_at(
+    cell: CellProbe,
+    pass: u32,
+    use_soft_whitelist: bool,
+    use_strict_blacklist: bool,
+) -> bool {
+    if !cell.loaded || cell.has_block_entity || cell.is_hard_protected {
+        return false
+    }
+    if pass == 0u32 {
+        // Always prefer air/replaceable first when `use_soft_whitelist` is on;
+        // even when off, try air/replaceable on pass 0 so we don't needlessly
+        // carve solid stone in a 1x1 room when an adjacent air block exists.
+        if use_soft_whitelist {
+            return cell.is_air || cell.is_soft_replaceable
+        }
+        return cell.is_air || cell.is_soft_replaceable
+    }
+    if pass == 1u32 {
+        if use_strict_blacklist && cell.is_strict_blacklisted {
+            return false
+        }
+        return !cell.is_strict_blacklisted
+    }
+    // Pass 2: last resort for non-protected, non-BE blocks when strict blacklist is disabled.
+    if use_strict_blacklist {
+        !cell.is_strict_blacklisted
+    } else {
+        true
+    }
+}
+
+/// Returns `true` when a supporting block (`blockUnderGrave`) may replace `under`.
+@budget(max_heap_allocs: 0)
+pub fn can_place_block_under(under: CellProbe, enabled: bool) -> bool {
+    enabled
+        && under.loaded
+        && !under.has_block_entity
+        && !under.is_hard_protected
+        && !under.is_strict_blacklisted
+        && (under.is_air || under.is_soft_replaceable)
+}
+
+/// Clamps an initial death coordinate for void, build-height ceiling, and optional world border.
+@budget(max_heap_allocs: 0)
+pub fn clamp_initial_grave_pos(
+    raw: BlockCoord,
+    min_y: i32,
+    max_y_inclusive: i32,
+    cfg_min_y: i32,
+    generate_in_void: bool,
+    border: Option<BorderBounds>,
+) -> BlockCoord {
+    let x: i32 = raw.x
+    let y: i32 = raw.y
+    let z: i32 = raw.z
+    let lower: i32 = if cfg_min_y < min_y { min_y } else if cfg_min_y > max_y_inclusive { max_y_inclusive } else { cfg_min_y }
+    if generate_in_void && y <= lower {
+        y = lower
+    }
+    if y < min_y {
+        y = min_y
+    }
+    if y > max_y_inclusive {
+        y = max_y_inclusive
+    }
+    if border is .Some(b) {
+        if x < b.min_x { x = b.min_x }
+        if x > b.max_x { x = b.max_x }
+        if z < b.min_z { z = b.min_z }
+        if z > b.max_z { z = b.max_z }
+    }
+    BlockCoord { x, y, z }
+}
+
+/// Builds the exact Manhattan-ordered offset list within `(rx, ry, rz)` (matching `BlockPos.withinManhattan`).
+pub fn manhattan_offsets(rx: i32, ry: i32, rz: i32) -> Vec<BlockCoord> {
+    let mx: i32 = if rx < 0i32 { 0i32 } else if rx > 12i32 { 12i32 } else { rx }
+    let my: i32 = if ry < 0i32 { 0i32 } else if ry > 12i32 { 12i32 } else { ry }
+    let mz: i32 = if rz < 0i32 { 0i32 } else if rz > 12i32 { 12i32 } else { rz }
+    let max_d: i32 = mx + my + mz
+    let out: Vec<BlockCoord> = Vec.with_capacity<BlockCoord>(128u64)
+    let d: i32 = 0i32
+    while d <= max_d {
+        let ax_max: i32 = if d < mx { d } else { mx }
+        let ax: i32 = 0i32
+        while ax <= ax_max {
+            let rem_x: i32 = d - ax
+            let ay_max: i32 = if rem_x < my { rem_x } else { my }
+            let ay: i32 = 0i32
+            while ay <= ay_max {
+                let az: i32 = rem_x - ay
+                if az <= mz {
+                    let sx_cnt: i32 = if ax == 0i32 { 1i32 } else { 2i32 }
+                    let sy_cnt: i32 = if ay == 0i32 { 1i32 } else { 2i32 }
+                    let sz_cnt: i32 = if az == 0i32 { 1i32 } else { 2i32 }
+                    let si: i32 = 0i32
+                    while si < sx_cnt {
+                        let dx: i32 = if si == 0i32 { ax } else { -ax }
+                        let sj: i32 = 0i32
+                        while sj < sy_cnt {
+                            let dy: i32 = if sj == 0i32 { ay } else { -ay }
+                            let sk: i32 = 0i32
+                            while sk < sz_cnt {
+                                let dz: i32 = if sk == 0i32 { az } else { -az }
+                                out.push(BlockCoord { x: dx, y: dy, z: dz })
+                                sk += 1i32
+                            }
+                            sj += 1i32
+                        }
+                        si += 1i32
+                    }
+                }
+                ay += 1i32
+            }
+            ax += 1i32
+        }
+        d += 1i32
+    }
+    out
+}
+
+/// Evaluates `GraveOverrideAreas` for `(dim_name, pos)`.
+@budget(max_heap_allocs: 0)
+pub fn area_drop_rule(areas: GraveOverrideAreas, dim_name: str, pos: BlockCoord) -> DropRule {
+    for i in 0u64..areas.areas.len() {
+        if areas.areas[i].world_id != dim_name {
+            continue
+        }
+        let f: BlockCoord = areas.areas[i].from
+        let t: BlockCoord = areas.areas[i].to
+        let min_x: i32 = if f.x <= t.x { f.x } else { t.x }
+        let max_x: i32 = if f.x >= t.x { f.x } else { t.x }
+        let min_y: i32 = if f.y <= t.y { f.y } else { t.y }
+        let max_y: i32 = if f.y >= t.y { f.y } else { t.y }
+        let min_z: i32 = if f.z <= t.z { f.z } else { t.z }
+        let max_z: i32 = if f.z >= t.z { f.z } else { t.z }
+        if pos.x < min_x || pos.x > max_x { continue }
+        if areas.areas[i].y_dependent && (pos.y < min_y || pos.y > max_y) { continue }
+        if pos.z < min_z || pos.z > max_z { continue }
+        return areas.areas[i].drop_rule
+    }
+    areas.default_drop_rule
+}
+
+@budget(max_heap_allocs: 0)
+priv fn i32_slice_contains(xs: [i32], v: i32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+/// Resolves the `DropRule` for one stack in `slot` (`-1` for modded/extra slots without a vanilla slot index),
+/// matching upstream `YigdServerEventHandler` precedence.
+@budget(max_heap_allocs: 0)
+pub fn resolve_drop_rule(
+    cfg: Config,
+    stack: StoredStack,
+    slot: i32,
+    base_area_rule: DropRule,
+) -> ResolvedRule {
+    if stored_is_empty(stack) {
+        return ResolvedRule { rule: base_area_rule, strip_keep_ivy: false, decrement_soulbound: false }
+    }
+    if slot >= 0i32 {
+        if i32_slice_contains(cfg.inventory.soulbound_slots.view_of(), slot) {
+            return ResolvedRule { rule: .Keep, strip_keep_ivy: false, decrement_soulbound: false }
+        }
+        if i32_slice_contains(cfg.inventory.vanishing_slots.view_of(), slot) {
+            return ResolvedRule { rule: .Destroy, strip_keep_ivy: false, decrement_soulbound: false }
+        }
+        if i32_slice_contains(cfg.inventory.drop_on_ground_slots.view_of(), slot) {
+            return ResolvedRule { rule: .Drop, strip_keep_ivy: false, decrement_soulbound: false }
+        }
+    }
+    if (stack.flags & SF_NATURAL_SOULBOUND) != 0u16 {
+        return ResolvedRule { rule: .Keep, strip_keep_ivy: false, decrement_soulbound: false }
+    }
+    if (stack.flags & SF_NATURAL_VANISHING) != 0u16 {
+        return ResolvedRule { rule: .Destroy, strip_keep_ivy: false, decrement_soulbound: false }
+    }
+    if (stack.flags & SF_GRAVE_INCOMPATIBLE) != 0u16 {
+        return ResolvedRule { rule: .Drop, strip_keep_ivy: false, decrement_soulbound: false }
+    }
+    if (stack.flags & SF_KEEP_IVY) != 0u16 {
+        return ResolvedRule { rule: .Keep, strip_keep_ivy: true, decrement_soulbound: false }
+    }
+    // Enchanted books carry STORED_ENCHANTMENTS, not active enchantments (matches vanilla EnchantmentHelper.hasTag).
+    if (stack.flags & SF_STORED_ENCHANTS_ONLY) == 0u16 {
+        if (stack.flags & SF_VANISHING) != 0u16 {
+            return ResolvedRule { rule: .Destroy, strip_keep_ivy: false, decrement_soulbound: false }
+        }
+        if cfg.extra.enable_soulbound && (stack.flags & SF_SOULBOUND) != 0u16 {
+            return ResolvedRule {
+                rule: .Keep
+                strip_keep_ivy: false
+                decrement_soulbound: cfg.inventory.lose_soulbound_level_on_death
+            }
+        }
+    }
+    ResolvedRule { rule: base_area_rule, strip_keep_ivy: false, decrement_soulbound: false }
+}
+
+/// Applies `resolve_drop_rule` to every slot in `inv` (pure; caller handles `MCP1` edits for `keep_ivy`/`soulbound`).
+pub fn assign_inventory_drop_rules(
+    cfg: Config,
+    mut inv: InventoryData,
+    base_area_rule: DropRule,
+) {
+    let van_limit: u64 = inv.main_size.to_u64() + inv.armor_size.to_u64() + inv.offhand_size.to_u64()
+    for i in 0u64..inv.items.len() {
+        let st: StoredStack = inv.items[i].stack
+        if stored_is_empty(st) { continue }
+        let slot_idx: i32 = if i < van_limit { i.to_i32() } else { -1i32 }
+        let rr: ResolvedRule = resolve_drop_rule(cfg, st, slot_idx, base_area_rule)
+        inv.items[i].drop_rule = rr.rule
+    }
+    let acc_def: DropRule = if cfg.compat.default_accessories_drop_rule == .PutInGrave {
+        base_area_rule
+    } else {
+        cfg.compat.default_accessories_drop_rule
+    }
+    for i in 0u64..inv.compat.len() {
+        let st: StoredStack = inv.compat[i].item.stack
+        if stored_is_empty(st) { continue }
+        let rr: ResolvedRule = resolve_drop_rule(cfg, st, -1i32, acc_def)
+        inv.compat[i].item.drop_rule = rr.rule
+    }
+}
+
+/// Returns a copy of `inv` keeping only slots matching `filter` (preserving slot indices).
+pub fn inventory_filtered(inv: InventoryData, filter: DropRuleFilter) -> InventoryData {
+    let items: Vec<GraveItem> = Vec.with_capacity<GraveItem>(inv.items.len())
+    for i in 0u64..inv.items.len() {
+        let gi: GraveItem = inv.items[i]
+        if !stored_is_empty(gi.stack) && filter_matches(filter, gi.drop_rule) {
+            items.push(gi)
+        } else {
+            items.push(grave_item_empty())
+        }
+    }
+    let compat: Vec<CompatSlotEntry> = Vec.new<CompatSlotEntry>()
+    for i in 0u64..inv.compat.len() {
+        let ce: CompatSlotEntry = inv.compat[i]
+        if !stored_is_empty(ce.item.stack) && filter_matches(filter, ce.item.drop_rule) {
+            compat.push(ce)
+        }
+    }
+    InventoryData {
+        items: move items
+        compat: move compat
+        main_size: inv.main_size
+        armor_size: inv.armor_size
+        offhand_size: inv.offhand_size
+    }
+}
+
+/// Removes `count` total items matching `item_hash` from `inv` (atomically: returns `false` without mutating if short).
+pub fn inventory_consume_item(mut inv: InventoryData, item_hash: u64, count: u32) -> bool {
+    if item_hash == 0u64 || count == 0u32 {
+        return false
+    }
+    let have: u64 = 0u64
+    for i in 0u64..inv.items.len() {
+        let s: StoredStack = inv.items[i].stack
+        if !stored_is_empty(s) && s.item_hash == item_hash && inv.items[i].drop_rule != .Destroy {
+            have += s.count.to_u64()
+        }
+    }
+    for i in 0u64..inv.compat.len() {
+        let s: StoredStack = inv.compat[i].item.stack
+        if !stored_is_empty(s) && s.item_hash == item_hash && inv.compat[i].item.drop_rule != .Destroy {
+            have += s.count.to_u64()
+        }
+    }
+    if have < count.to_u64() {
+        return false
+    }
+    let rem: u32 = count
+    for i in 0u64..inv.items.len() {
+        if rem == 0u32 { break }
+        let s: StoredStack = inv.items[i].stack
+        if !stored_is_empty(s) && s.item_hash == item_hash && inv.items[i].drop_rule != .Destroy {
+            let take: u32 = if s.count <= rem { s.count } else { rem }
+            inv.items[i].stack = stored_with_count(s, s.count - take)
+            rem -= take
+        }
+    }
+    for i in 0u64..inv.compat.len() {
+        if rem == 0u32 { break }
+        let s: StoredStack = inv.compat[i].item.stack
+        if !stored_is_empty(s) && s.item_hash == item_hash && inv.compat[i].item.drop_rule != .Destroy {
+            let take: u32 = if s.count <= rem { s.count } else { rem }
+            inv.compat[i].item.stack = stored_with_count(s, s.count - take)
+            rem -= take
+        }
+    }
+    true
+}
+
+priv fn push_lost_single(mut inv: InventoryData, one: StoredStack, rule: DropRule) {
+    // Merge into an existing extra slot (or any slot with identical drop_rule and components)
+    // without disturbing empty main slots' original layout if possible.
+    let base: u64 = inv.main_size.to_u64() + inv.armor_size.to_u64() + inv.offhand_size.to_u64()
+    for i in base..inv.items.len() {
+        let gi: GraveItem = inv.items[i]
+        if gi.drop_rule == rule
+            && stored_same_item_components(gi.stack, one)
+            && gi.stack.count < gi.stack.max_stack.to_u32()
+        {
+            inv.items[i].stack.count += 1u32
+            return
+        }
+    }
+    if inv.items.len() < base + MAX_EXTRA_ITEMS {
+        inv.items.push(GraveItem { stack: one, drop_rule: rule })
+    } else {
+        // Fallback: reuse any empty extra slot, else append safely capped.
+        for i in 0u64..inv.main_size.to_u64() {
+            if i < inv.items.len() && stored_is_empty(inv.items[i].stack) {
+                inv.items[i] = GraveItem { stack: one, drop_rule: rule }
+                return
+            }
+        }
+        inv.items.push(GraveItem { stack: one, drop_rule: rule })
+    }
+}
+
+/// Applies `inventoryConfig.itemLoss` deterministically using `rng_state`.
+/// Preserves exact total item counts across all `DropRule` buckets (reclassifies into `loss_drop_rule`).
+pub fn apply_item_loss(loss: ItemLossConfig, mut inv: InventoryData, mut rng_state: u64) {
+    if !loss.enabled || loss.percent_chance_of_loss <= 0i32 {
+        return
+    }
+    let from: i32 = 0i32
+    let to: i32 = 0i32
+    if loss.use_percent_range {
+        let total: i64 = 0i64
+        for i in 0u64..inv.items.len() {
+            let gi: GraveItem = inv.items[i]
+            if !stored_is_empty(gi.stack) && gi.drop_rule != .Destroy {
+                if loss.affect_stacks { total += 1i64 } else { total += gi.stack.count.to_i64() }
+            }
+        }
+        if loss.include_modded_inventories {
+            for i in 0u64..inv.compat.len() {
+                let gi: GraveItem = inv.compat[i].item
+                if !stored_is_empty(gi.stack) && gi.drop_rule != .Destroy {
+                    if loss.affect_stacks { total += 1i64 } else { total += gi.stack.count.to_i64() }
+                }
+            }
+        }
+        let rf: i64 = if loss.loss_range_from < 0i32 { 0i64 } else if loss.loss_range_from > 100i32 { 100i64 } else { loss.loss_range_from.to_i64() }
+        let rt: i64 = if loss.loss_range_to < 0i32 { 0i64 } else if loss.loss_range_to > 100i32 { 100i64 } else { loss.loss_range_to.to_i64() }
+        from = ((total * rf) / 100i64).to_i32()
+        to = ((total * rt) / 100i64).to_i32()
+    } else {
+        from = if loss.loss_range_from < 0i32 { 0i32 } else { loss.loss_range_from }
+        to = if loss.loss_range_to < 0i32 { 0i32 } else { loss.loss_range_to }
+    }
+    let amount: i32 = if from < to {
+        let span: u64 = (to - from + 1i32).to_u64()
+        from + rng_bound(mut rng_state, span).to_i32()
+    } else {
+        from
+    }
+    let cap_amt: i32 = if amount > 4096i32 { 4096i32 } else { amount }
+    let cand_idx: Vec<u64> = Vec.new<u64>()
+    let cand_w: Vec<u64> = Vec.new<u64>()
+    let step: i32 = 0i32
+    while step < cap_amt {
+        step += 1i32
+        let roll: u64 = rng_bound(mut rng_state, 100u64)
+        if roll >= loss.percent_chance_of_loss.to_u64() {
+            continue
+        }
+        cand_idx.clear()
+        cand_w.clear()
+        let total_w: u64 = 0u64
+        let vlen: u64 = inv.items.len()
+        for i in 0u64..vlen {
+            let gi: GraveItem = inv.items[i]
+            if stored_is_empty(gi.stack) { continue }
+            if gi.drop_rule == loss.loss_drop_rule || gi.drop_rule == .Destroy || gi.drop_rule == .Drop { continue }
+            if gi.drop_rule == .Keep && !loss.can_lose_soulbound { continue }
+            if (gi.stack.flags & SF_LOSS_IMMUNE) != 0u16 { continue }
+            cand_idx.push(i)
+            let w: u64 = gi.stack.count.to_u64()
+            cand_w.push(w)
+            total_w += w
+        }
+        if loss.include_modded_inventories {
+            for i in 0u64..inv.compat.len() {
+                let gi: GraveItem = inv.compat[i].item
+                if stored_is_empty(gi.stack) { continue }
+                if gi.drop_rule == loss.loss_drop_rule || gi.drop_rule == .Destroy || gi.drop_rule == .Drop { continue }
+                if gi.drop_rule == .Keep && !loss.can_lose_soulbound { continue }
+                if (gi.stack.flags & SF_LOSS_IMMUNE) != 0u16 { continue }
+                cand_idx.push(vlen + i)
+                let w: u64 = gi.stack.count.to_u64()
+                cand_w.push(w)
+                total_w += w
+            }
+        }
+        if cand_idx.is_empty() || total_w == 0u64 {
+            break
+        }
+        let chosen: u64 = if loss.weighted_selection {
+            let r: u64 = rng_bound(mut rng_state, total_w)
+            let acc: u64 = 0u64
+            let pick: u64 = cand_idx[0u64]
+            for k in 0u64..cand_idx.len() {
+                acc += cand_w[k]
+                if r < acc {
+                    pick = cand_idx[k]
+                    break
+                }
+            }
+            pick
+        } else {
+            cand_idx[rng_bound(mut rng_state, cand_idx.len())]
+        }
+        if chosen < vlen {
+            let cur: StoredStack = inv.items[chosen].stack
+            if loss.affect_stacks || cur.count <= 1u32 {
+                inv.items[chosen].drop_rule = loss.loss_drop_rule
+            } else {
+                // Copy BEFORE shrinking (fixes upstream `stack.shrink(1)` ordering bug).
+                let one: StoredStack = stored_with_count(cur, 1u32)
+                inv.items[chosen].stack = stored_with_count(cur, cur.count - 1u32)
+                push_lost_single(mut inv, one, loss.loss_drop_rule)
+            }
+        } else {
+            let ci: u64 = chosen - vlen
+            let cur: StoredStack = inv.compat[ci].item.stack
+            if loss.affect_stacks || cur.count <= 1u32 {
+                inv.compat[ci].item.drop_rule = loss.loss_drop_rule
+            } else {
+                let one: StoredStack = stored_with_count(cur, 1u32)
+                inv.compat[ci].item.stack = stored_with_count(cur, cur.count - 1u32)
+                push_lost_single(mut inv, one, loss.loss_drop_rule)
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_binding(s: StoredStack) -> bool {
+    !stored_is_empty(s)
+        && (s.flags & SF_STORED_ENCHANTS_ONLY) == 0u16
+        && (s.flags & SF_BINDING) != 0u16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn merge_into_main_and_offhand(mut slots: Vec<StoredStack>, incoming_in: StoredStack, allow_merge: bool) -> StoredStack {
+    let incoming: StoredStack = incoming_in
+    if stored_is_empty(incoming) {
+        return stored_empty()
+    }
+    if allow_merge && incoming.max_stack > 1u16 {
+        // Merge into existing matching stacks in main (0..36) first, then offhand (40).
+        // Never merge into armor slots (36..40) so armor stays single-item safe.
+        for i in 0u64..INV_MAIN_SIZE {
+            if stored_is_empty(incoming) { break }
+            let dst: StoredStack = slots[i]
+            if stored_same_item_components(dst, incoming) && dst.count < dst.max_stack.to_u32() {
+                let space: u32 = dst.max_stack.to_u32() - dst.count
+                let add: u32 = if incoming.count <= space { incoming.count } else { space }
+                slots[i].count = dst.count + add
+                incoming = stored_with_count(incoming, incoming.count - add)
+            }
+        }
+        if !stored_is_empty(incoming) {
+            let dst: StoredStack = slots[40u64]
+            if stored_same_item_components(dst, incoming) && dst.count < dst.max_stack.to_u32() {
+                let space: u32 = dst.max_stack.to_u32() - dst.count
+                let add: u32 = if incoming.count <= space { incoming.count } else { space }
+                slots[40u64].count = dst.count + add
+                incoming = stored_with_count(incoming, incoming.count - add)
+            }
+        }
+    }
+    incoming
+}
+
+/// Inserts `incoming` into `slots` (`0..36` main, merging if `allow_merge`), returning any leftover.
+pub fn insert_stack_into_main(mut slots: Vec<StoredStack>, incoming: StoredStack, allow_merge: bool) -> StoredStack {
+    let rem: StoredStack = merge_into_main_and_offhand(mut slots, incoming, allow_merge)
+    if stored_is_empty(rem) {
+        return stored_empty()
+    }
+    for i in 0u64..INV_MAIN_SIZE {
+        if stored_is_empty(slots[i]) {
+            slots[i] = rem
+            return stored_empty()
+        }
+    }
+    rem
+}
+
+/// Maps slot index `i` from an `InventoryData` (with arbitrary `main/armor/offhand` sizes)
+/// to a vanilla 41-slot index (`0..41`), or `41` if it is an extra/overflow slot.
+@budget(max_heap_allocs: 0)
+priv fn map_to_vanilla_slot(i: u64, main_sz: u64, armor_sz: u64, off_sz: u64) -> u64 {
+    if i < main_sz {
+        if i < INV_MAIN_SIZE { i } else { INV_TOTAL_SIZE }
+    } else if i < main_sz + armor_sz {
+        let g: u64 = i - main_sz
+        if g < INV_ARMOR_SIZE { INV_MAIN_SIZE + g } else { INV_TOTAL_SIZE }
+    } else if i < main_sz + armor_sz + off_sz {
+        let g: u64 = i - (main_sz + armor_sz)
+        if g < INV_OFFHAND_SIZE { INV_MAIN_SIZE + INV_ARMOR_SIZE + g } else { INV_TOTAL_SIZE }
+    } else {
+        INV_TOTAL_SIZE
+    }
+}
+
+/// Merges a filtered `grave_inv` with `current_slots` (length `41`) according to `priority`,
+/// `merge_stacks`, and `treat_binding_curse`.
+///
+/// **Strict conservation invariant:** the multiset of `(item_hash, meta_id, damage, flags)`
+/// counts in `current_slots + grave_inv(matching filter)` equals
+/// `outcome.slots + outcome.compat_to_restore + outcome.overflow` with zero loss and zero dupes.
+///
+/// **Curse of Binding invariant (when `treat_binding_curse == true`):**
+/// - Binding-cursed armor in `grave_inv` is pulled out of armor slots into main/overflow (never forced back on).
+/// - Binding-cursed armor currently worn in `current_slots[36..40]` stays locked in its exact armor slot,
+///   even when `priority == .Grave` (displacing the grave's armor piece to main/overflow).
+pub fn merge_grave_into_player(
+    current_slots: [StoredStack],
+    grave_inv: InventoryData,
+    filter: DropRuleFilter,
+    priority: ClaimPriority,
+    merge_stacks: bool,
+    treat_binding_curse: bool,
+) -> MergeOutcome {
+    let cur: Vec<StoredStack> = Vec.filled<StoredStack>(INV_TOTAL_SIZE, stored_empty())
+    let extras: Vec<StoredStack> = Vec.new<StoredStack>()
+    for i in 0u64..current_slots.len() {
+        let s: StoredStack = current_slots[i]
+        if stored_is_empty(s) { continue }
+        if i < INV_TOTAL_SIZE {
+            cur[i] = s
+        } else {
+            extras.push(s)
+        }
+    }
+
+    let grv: Vec<StoredStack> = Vec.filled<StoredStack>(INV_TOTAL_SIZE, stored_empty())
+    let ms: u64 = grave_inv.main_size.to_u64()
+    let asz: u64 = grave_inv.armor_size.to_u64()
+    let osz: u64 = grave_inv.offhand_size.to_u64()
+    for i in 0u64..grave_inv.items.len() {
+        let gi: GraveItem = grave_inv.items[i]
+        if stored_is_empty(gi.stack) || !filter_matches(filter, gi.drop_rule) {
+            continue
+        }
+        let dst: u64 = map_to_vanilla_slot(i, ms, asz, osz)
+        if dst < INV_TOTAL_SIZE && stored_is_empty(grv[dst]) {
+            if treat_binding_curse && dst >= INV_MAIN_SIZE && dst < INV_MAIN_SIZE + INV_ARMOR_SIZE && is_binding(gi.stack) {
+                extras.push(gi.stack)
+            } else {
+                grv[dst] = gi.stack
+            }
+        } else {
+            extras.push(gi.stack)
+        }
+    }
+
+    let compat_out: Vec<CompatSlotEntry> = Vec.new<CompatSlotEntry>()
+    for i in 0u64..grave_inv.compat.len() {
+        let ce: CompatSlotEntry = grave_inv.compat[i]
+        if stored_is_empty(ce.item.stack) || !filter_matches(filter, ce.item.drop_rule) {
+            continue
+        }
+        if treat_binding_curse && is_binding(ce.item.stack) {
+            extras.push(ce.item.stack)
+        } else {
+            compat_out.push(ce)
+        }
+    }
+
+    let primary: Vec<StoredStack> = Vec.filled<StoredStack>(INV_TOTAL_SIZE, stored_empty())
+    let secondary: Vec<StoredStack> = Vec.filled<StoredStack>(INV_TOTAL_SIZE, stored_empty())
+    for i in 0u64..INV_TOTAL_SIZE {
+        if priority == .Grave {
+            primary[i] = grv[i]
+            secondary[i] = cur[i]
+        } else {
+            primary[i] = cur[i]
+            secondary[i] = grv[i]
+        }
+    }
+
+    // Keep currently-worn Curse of Binding armor pinned on the player even under `GRAVE` priority.
+    if treat_binding_curse && priority == .Grave {
+        for a in INV_MAIN_SIZE..(INV_MAIN_SIZE + INV_ARMOR_SIZE) {
+            if is_binding(secondary[a]) {
+                if !stored_is_empty(primary[a]) {
+                    extras.push(primary[a])
+                }
+                primary[a] = secondary[a]
+                secondary[a] = stored_empty()
+            }
+        }
+    }
+
+    // Place secondary stacks: merge into matching stacks first (if enabled), then keep own slot if empty, else defer to extras.
+    for i in 0u64..INV_TOTAL_SIZE {
+        let inc: StoredStack = secondary[i]
+        if stored_is_empty(inc) { continue }
+        let is_armor: bool = i >= INV_MAIN_SIZE && i < INV_MAIN_SIZE + INV_ARMOR_SIZE
+        let rem: StoredStack = if !is_armor && merge_stacks {
+            merge_into_main_and_offhand(mut primary, inc, true)
+        } else {
+            inc
+        }
+        if !stored_is_empty(rem) {
+            if stored_is_empty(primary[i]) {
+                primary[i] = rem
+            } else {
+                extras.push(rem)
+            }
+        }
+    }
+
+    // Fit every deferred extra stack into main inventory (checking ALL items, not stopping on first unstackable!).
+    let overflow: Vec<StoredStack> = Vec.new<StoredStack>()
+    for i in 0u64..extras.len() {
+        let left: StoredStack = insert_stack_into_main(mut primary, extras[i], merge_stacks)
+        if !stored_is_empty(left) {
+            overflow.push(left)
+        }
+    }
+
+    MergeOutcome {
+        slots: move primary
+        compat_to_restore: move compat_out
+        overflow: move overflow
+    }
+}
+
+/// Formats a non-negative second count as `hh:mm:ss` (matching upstream `getTimeUntilRobbable`).
+pub fn format_hms(total_secs: i64) -> str {
+    let s: i64 = if total_secs < 0i64 { 0i64 } else { total_secs }
+    let hrs: i64 = s / 3600i64
+    let mins: i64 = (s / 60i64) % 60i64
+    let secs: i64 = s % 60i64
+    let out: str = ""
+    if hrs < 10i64 { out.push("0") }
+    std.text.push_i64(mut out, hrs)
+    out.push(":")
+    if mins < 10i64 { out.push("0") }
+    std.text.push_i64(mut out, mins)
+    out.push(":")
+    if secs < 10i64 { out.push("0") }
+    std.text.push_i64(mut out, secs)
+    out
+}
+
+/// Evaluates whether `claimer_uuid` may claim `grave` at `now_game_time`.
+@budget(max_heap_allocs: 0)
+pub fn evaluate_claim(
+    cfg: Config,
+    grave: GraveRecord,
+    claimer_uuid: Uuid128,
+    claimer_dead: bool,
+    now_game_time: i64,
+    holding_key: bool,
+    key_grave_id: Uuid128,
+    key_owner_uuid: Uuid128,
+    holding_shovel: bool,
+) -> ClaimDecision {
+    let is_owner: bool = !uuid_is_zero(grave.owner_uuid) && uuid_eq(claimer_uuid, grave.owner_uuid)
+    let is_rob: bool = !is_owner
+    if grave.status != .Unclaimed {
+        return ClaimDecision { allowed: false, consume_key: false, is_robbery: is_rob, reason: .NotUnclaimed, remaining_secs: 0i64 }
+    }
+    if claimer_dead {
+        return ClaimDecision { allowed: false, consume_key: false, is_robbery: is_rob, reason: .PlayerDead, remaining_secs: 0i64 }
+    }
+    if cfg.extra.grave_keys.enabled {
+        if holding_key {
+            let matched: bool = match cfg.extra.grave_keys.targeting {
+                .AnyGrave => true,
+                .PlayerGrave => !uuid_is_zero(key_owner_uuid) && uuid_eq(key_owner_uuid, grave.owner_uuid),
+                .SpecificGrave => !uuid_is_zero(key_grave_id) && uuid_eq(key_grave_id, grave.grave_id),
+            }
+            if matched {
+                return ClaimDecision { allowed: true, consume_key: true, is_robbery: is_rob, reason: .None, remaining_secs: 0i64 }
+            }
+        }
+        if cfg.extra.grave_keys.required {
+            return ClaimDecision { allowed: false, consume_key: false, is_robbery: is_rob, reason: .MissingKey, remaining_secs: 0i64 }
+        }
+    }
+    if cfg.grave.require_shovel_to_loot && !holding_shovel {
+        return ClaimDecision { allowed: false, consume_key: false, is_robbery: is_rob, reason: .MissingShovel, remaining_secs: 0i64 }
+    }
+    if is_owner || !grave.locked {
+        return ClaimDecision { allowed: true, consume_key: false, is_robbery: is_rob, reason: .None, remaining_secs: 0i64 }
+    }
+    let rob: GraveRobbingConfig = cfg.grave.grave_robbing
+    if !rob.enabled {
+        return ClaimDecision { allowed: false, consume_key: false, is_robbery: true, reason: .RobbingDisabled, remaining_secs: 0i64 }
+    }
+    if rob.killer_skip_wait_time && !uuid_is_zero(grave.killer_uuid) && uuid_eq(claimer_uuid, grave.killer_uuid) {
+        return ClaimDecision { allowed: true, consume_key: false, is_robbery: true, reason: .None, remaining_secs: 0i64 }
+    }
+    let delay_ticks: i64 = time_unit_to_seconds(rob.after_time, rob.time_unit) * 20i64
+    let elapsed: i64 = now_game_time - grave.creation_time.game_time
+    if elapsed < delay_ticks {
+        let rem_ticks: i64 = delay_ticks - elapsed
+        let rem_secs: i64 = (rem_ticks + 19i64) / 20i64
+        return ClaimDecision { allowed: false, consume_key: false, is_robbery: true, reason: .RobTooEarly, remaining_secs: rem_secs }
+    }
+    ClaimDecision { allowed: true, consume_key: false, is_robbery: true, reason: .None, remaining_secs: 0i64 }
+}
+
+/// Returns `true` when `grave` has exceeded `graveTimeout`.
+@budget(max_heap_allocs: 0)
+pub fn grave_is_timed_out(tc: GraveTimeoutConfig, grave: GraveRecord, now_game_time: i64) -> bool {
+    if !tc.enabled || grave.status != .Unclaimed {
+        return false
+    }
+    let limit_ticks: i64 = time_unit_to_seconds(tc.after_time, tc.time_unit) * 20i64
+    (now_game_time - grave.creation_time.game_time) >= limit_ticks
+}
+
+/// Returns `true` when `player_uuid` is permitted to generate graves under `store`'s whitelist/blacklist.
+@budget(max_heap_allocs: 0)
+pub fn store_is_in_list(store: DeathInfoStore, uuid: Uuid128) -> bool {
+    for i in 0u64..store.affected_players.len() {
+        if uuid_eq(store.affected_players[i].uuid, uuid) {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether a grave may generate (matching upstream `AllowGraveGenerationEvent`,
+/// fixing upstream's missing `return false` on whitelist/blacklist mismatch).
+pub fn allow_grave_generation(
+    cfg: Config,
+    store: DeathInfoStore,
+    owner_uuid: Uuid128,
+    dim_name: str,
+    raw_y: i32,
+    world_min_y: i32,
+    damage_type_hash: u64,
+    is_grave_empty: bool,
+) -> bool {
+    if !cfg.grave.enabled {
+        return false
+    }
+    let in_list: bool = store_is_in_list(store, owner_uuid)
+    if store.list_mode == .Whitelist && !in_list {
+        return false
+    }
+    if store.list_mode == .Blacklist && in_list {
+        return false
+    }
+    if !cfg.grave.generate_empty_graves && is_grave_empty {
+        return false
+    }
+    for i in 0u64..cfg.grave.dimension_blacklist.len() {
+        if cfg.grave.dimension_blacklist[i] == dim_name {
+            return false
+        }
+    }
+    if !cfg.grave.generate_grave_in_void && raw_y < world_min_y {
+        return false
+    }
+    if damage_type_hash != 0u64 && !cfg.grave.ignored_death_types.is_empty() {
+        let msg_id: str = damage_type_msg_id(damage_type_hash)
+        for i in 0u64..cfg.grave.ignored_death_types.len() {
+            let entry: str = cfg.grave.ignored_death_types[i]
+            if !msg_id.is_empty() && entry == msg_id {
+                return false
+            }
+            if content.canonical_parse_hash(entry) == damage_type_hash {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` when `entry` should show a glowing outline to the local player (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn should_render_grave_glow(
+    entry: GraveRenderEntry,
+    local_uuid: Uuid128,
+    player_x: f64,
+    player_y: f64,
+    player_z: f64,
+    cfg_glow: bool,
+    cfg_dist: i32,
+    synced_glow: bool,
+    synced_max_dist: i32,
+    has_death_sight: bool,
+    ds_cfg: DeathSightConfig,
+    synced_ds_range: f64,
+) -> bool {
+    if !entry.unclaimed || !cfg_glow || !synced_glow {
+        return false
+    }
+    let eff_d: i32 = if cfg_dist < synced_max_dist { cfg_dist } else { synced_max_dist }
+    let dist: f64 = if eff_d <= 0i32 { 0.0f64 } else { eff_d.to_f64() }
+    let allowed: bool = entry.has_skull && !uuid_is_zero(local_uuid) && uuid_eq(entry.skull_uuid, local_uuid)
+    if has_death_sight && ds_cfg.enabled {
+        dist = if ds_cfg.range < synced_ds_range { ds_cfg.range } else { synced_ds_range }
+        // Fixes upstream bug where `OWN_GRAVES` accidentally cleared `isOwner` to `false`.
+        if ds_cfg.targets == .AllGraves {
+            allowed = true
+        } else if ds_cfg.targets == .PlayerGraves {
+            allowed = entry.has_skull
+        }
+    }
+    if !allowed || !(dist > 0.0f64) {
+        return false
+    }
+    let dx: f64 = (entry.pos.x.to_f64() + 0.5f64) - player_x
+    let dy: f64 = (entry.pos.y.to_f64() + 0.5f64) - player_y
+    let dz: f64 = (entry.pos.z.to_f64() + 0.5f64) - player_z
+    (dx * dx + dy * dy + dz * dz) < (dist * dist)
+}
+
+/// Checks whether a player standing at `(px, py, pz)` is standing on a grave at `gp` (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn is_player_standing_on_grave(px: f64, py: f64, pz: f64, gp: BlockCoord) -> bool {
+    let bx: i32 = floor_i32(px)
+    let bz: i32 = floor_i32(pz)
+    if bx != gp.x || bz != gp.z {
+        return false
+    }
+    let gy: f64 = gp.y.to_f64()
+    // Grave bottom slab is `y + 1/16` (`0.0625`), headstone top is `y + 1.0`.
+    py >= gy - 0.05f64 && py <= gy + 1.15f64
+}
+
+/// Finds the closest unclaimed grave in `dim` for `graveCompass.pointToClosest` (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn find_closest_unclaimed_grave(
+    store: DeathInfoStore,
+    holder_uuid: Uuid128,
+    dim: i32,
+    from: BlockCoord,
+    mode: CompassTarget,
+) -> Option<BlockCoord> {
+    if mode == .Disabled {
+        return .None
+    }
+    let best: Option<BlockCoord> = .None
+    let best_d2: f64 = 0.0f64
+    for i in 0u64..store.graves.len() {
+        if store.graves[i].status != .Unclaimed || store.graves[i].dim != dim {
+            continue
+        }
+        if mode == .Player && !uuid_eq(store.graves[i].owner_uuid, holder_uuid) {
+            continue
+        }
+        let p: BlockCoord = store.graves[i].pos
+        let dx: f64 = (p.x - from.x).to_f64()
+        let dy: f64 = (p.y - from.y).to_f64()
+        let dz: f64 = (p.z - from.z).to_f64()
+        let d2: f64 = dx * dx + dy * dy + dz * dz
+        if best.is_none() || d2 < best_d2 {
+            best = .Some(p)
+            best_d2 = d2
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// `DeathInfoStore` helpers
+// ---------------------------------------------------------------------------
+
+/// Finds a grave index by UUID (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn store_find_grave(store: DeathInfoStore, id: Uuid128) -> Option<u64> {
+    if uuid_is_zero(id) { return .None }
+    for i in 0u64..store.graves.len() {
+        if uuid_eq(store.graves[i].grave_id, id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Finds a placed grave index at `(dim, pos)` (prefers `Unclaimed` if any; zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn store_find_grave_at(store: DeathInfoStore, dim: i32, pos: BlockCoord) -> Option<u64> {
+    let fallback: Option<u64> = .None
+    for i in 0u64..store.graves.len() {
+        if store.graves[i].block_placed && store.graves[i].dim == dim && store.graves[i].pos == pos {
+            if store.graves[i].status == .Unclaimed {
+                return .Some(i)
+            }
+            fallback = .Some(i)
+        }
+    }
+    fallback
+}
+
+/// Finds a decorative grave index at `(dim, pos)` (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn store_find_deco_at(store: DeathInfoStore, dim: i32, pos: BlockCoord) -> Option<u64> {
+    for i in 0u64..store.deco_graves.len() {
+        if store.deco_graves[i].dim == dim && store.deco_graves[i].pos == pos {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Removes a decorative grave at `(dim, pos)`, returning it if present.
+pub fn store_remove_deco_at(mut store: DeathInfoStore, dim: i32, pos: BlockCoord) -> Option<DecoGrave> {
+    let .Some(idx) = store_find_deco_at(store, dim, pos) else { return .None }
+    let removed: DecoGrave = deco_grave_clone(store.deco_graves[idx])
+    let next: Vec<DecoGrave> = Vec.with_capacity<DecoGrave>(store.deco_graves.len() - 1u64)
+    for i in 0u64..store.deco_graves.len() {
+        if i != idx {
+            next.push(deco_grave_clone(store.deco_graves[i]))
+        }
+    }
+    store.deco_graves = move next
+    .Some(move removed)
+}
+
+/// Finds the latest (newest) `Unclaimed` grave index for `owner_uuid` (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn store_latest_unclaimed(store: DeathInfoStore, owner_uuid: Uuid128) -> Option<u64> {
+    let i: u64 = store.graves.len()
+    while i > 0u64 {
+        i -= 1u64
+        if uuid_eq(store.graves[i].owner_uuid, owner_uuid) && store.graves[i].status == .Unclaimed {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Finds the latest non-`Claimed` (`Unclaimed` or `Destroyed`) grave index for `owner_uuid`.
+@budget(max_heap_allocs: 0)
+pub fn store_latest_restorable(store: DeathInfoStore, owner_uuid: Uuid128) -> Option<u64> {
+    let i: u64 = store.graves.len()
+    while i > 0u64 {
+        i -= 1u64
+        if uuid_eq(store.graves[i].owner_uuid, owner_uuid) && store.graves[i].status != .Claimed {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_grave_at_index(mut store: DeathInfoStore, idx: u64) -> GraveRecord {
+    let removed: GraveRecord = grave_record_clone(store.graves[idx])
+    let next: Vec<GraveRecord> = Vec.with_capacity<GraveRecord>(store.graves.len() - 1u64)
+    for i in 0u64..store.graves.len() {
+        if i != idx {
+            next.push(grave_record_clone(store.graves[i]))
+        }
+    }
+    store.graves = move next
+    removed
+}
+
+/// Adds `rec` to `store`, enforcing `max_per_player` and `HARD_MAX_TOTAL_GRAVES`.
+/// Returns any evicted oldest graves (preserving their original `status` so the caller
+/// can drop contents when `status == .Unclaimed && dropFromOldestWhenDeleted`).
+pub fn store_add_backup(mut store: DeathInfoStore, move rec: GraveRecord, max_per_player: i32) -> Vec<GraveRecord> {
+    let owner: Uuid128 = rec.owner_uuid
+    let cap: u64 = if max_per_player < 1i32 {
+        1u64
+    } else if max_per_player.to_u64() > HARD_MAX_BACKUPS_PER_PLAYER {
+        HARD_MAX_BACKUPS_PER_PLAYER
+    } else {
+        max_per_player.to_u64()
+    }
+    store.graves.push(move rec)
+    let evicted: Vec<GraveRecord> = Vec.new<GraveRecord>()
+    loop {
+        let cnt: u64 = 0u64
+        let oldest: Option<u64> = .None
+        for i in 0u64..store.graves.len() {
+            if uuid_eq(store.graves[i].owner_uuid, owner) {
+                cnt += 1u64
+                if oldest.is_none() { oldest = .Some(i) }
+            }
+        }
+        if cnt <= cap { break }
+        if oldest is .Some(oi) {
+            evicted.push(remove_grave_at_index(mut store, oi))
+        } else {
+            break
+        }
+    }
+    while store.graves.len() > HARD_MAX_TOTAL_GRAVES {
+        evicted.push(remove_grave_at_index(mut store, 0u64))
+    }
+    evicted
+}
+
+/// Deletes a grave by UUID, returning `(outcome, removed_record)`.
+pub fn store_delete_grave(mut store: DeathInfoStore, id: Uuid128) -> (DeleteOutcome, Option<GraveRecord>) {
+    let .Some(idx) = store_find_grave(store, id) else {
+        return (.NotFound, .None)
+    }
+    let rec: GraveRecord = remove_grave_at_index(mut store, idx)
+    let out: DeleteOutcome = if rec.block_placed { .RemovedHadBlock } else { .RemovedNoBlock }
+    (out, .Some(move rec))
+}
+
+/// Stores a pending `RespawnData` for `owner_uuid` only if none is already pending
+/// (matches upstream `DeathInfoManager.addRespawnComponent` duplicate-death guard).
+pub fn store_put_respawn_if_absent(mut store: DeathInfoStore, move r: RespawnData) -> bool {
+    for i in 0u64..store.respawns.len() {
+        if uuid_eq(store.respawns[i].owner_uuid, r.owner_uuid) {
+            return false
+        }
+    }
+    store.respawns.push(move r)
+    true
+}
+
+/// Takes (removes and returns) the pending `RespawnData` for `owner_uuid`.
+pub fn store_take_respawn(mut store: DeathInfoStore, owner_uuid: Uuid128) -> Option<RespawnData> {
+    let found: Option<u64> = .None
+    for i in 0u64..store.respawns.len() {
+        if uuid_eq(store.respawns[i].owner_uuid, owner_uuid) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return .None }
+    let taken: RespawnData = respawn_data_clone(store.respawns[idx])
+    let next: Vec<RespawnData> = Vec.with_capacity<RespawnData>(store.respawns.len() - 1u64)
+    for i in 0u64..store.respawns.len() {
+        if i != idx {
+            next.push(respawn_data_clone(store.respawns[i]))
+        }
+    }
+    store.respawns = move next
+    .Some(move taken)
+}
+
+/// Adds a player to the whitelist/blacklist (returns `true` if newly inserted).
+pub fn store_list_add(mut store: DeathInfoStore, uuid: Uuid128, name: str) -> bool {
+    if uuid_is_zero(uuid) { return false }
+    for i in 0u64..store.affected_players.len() {
+        if uuid_eq(store.affected_players[i].uuid, uuid) {
+            store.affected_players[i].name = truncate_utf8(name, MAX_NAME_BYTES)
+            return false
+        }
+    }
+    if store.affected_players.len() >= MAX_LIST_PLAYERS {
+        return false
+    }
+    store.affected_players.push(PlayerEntry { uuid, name: truncate_utf8(name, MAX_NAME_BYTES) })
+    true
+}
+
+/// Removes a player from the whitelist/blacklist (returns `true` if removed).
+pub fn store_list_remove(mut store: DeathInfoStore, uuid: Uuid128) -> bool {
+    let found: Option<u64> = .None
+    for i in 0u64..store.affected_players.len() {
+        if uuid_eq(store.affected_players[i].uuid, uuid) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return false }
+    let next: Vec<PlayerEntry> = Vec.with_capacity<PlayerEntry>(store.affected_players.len() - 1u64)
+    for i in 0u64..store.affected_players.len() {
+        if i != idx {
+            next.push(PlayerEntry {
+                uuid: store.affected_players[i].uuid
+                name: store.affected_players[i].name.clone()
+            })
+        }
+    }
+    store.affected_players = move next
+    true
+}
+
+/// Updates a player's synced `(claim, rob)` priority override.
+pub fn store_set_priority(mut store: DeathInfoStore, uuid: Uuid128, claim: ClaimPriority, rob: ClaimPriority) {
+    if uuid_is_zero(uuid) { return }
+    for i in 0u64..store.priorities.len() {
+        if uuid_eq(store.priorities[i].uuid, uuid) {
+            store.priorities[i].claim = claim
+            store.priorities[i].rob = rob
+            return
+        }
+    }
+    if store.priorities.len() < 2048u64 {
+        store.priorities.push(PlayerPriority { uuid, claim, rob })
+    }
+}
+
+/// Returns a player's effective `ClaimPriority` (fixes upstream's `ROB_PRIORITIES` -> `CLAIM_PRIORITIES` typo!).
+@budget(max_heap_allocs: 0)
+pub fn store_get_priority(store: DeathInfoStore, cfg: Config, uuid: Uuid128, is_owner: bool) -> ClaimPriority {
+    for i in 0u64..store.priorities.len() {
+        if uuid_eq(store.priorities[i].uuid, uuid) {
+            return if is_owner { store.priorities[i].claim } else { store.priorities[i].rob }
+        }
+    }
+    if is_owner { cfg.grave.claim_priority } else { cfg.grave.grave_robbing.rob_priority }
+}
+
+/// Builds `LightGraveData` list for `owner_uuid` in newest-first order.
+pub fn store_light_graves_for(store: DeathInfoStore, owner_uuid: Uuid128) -> Vec<LightGraveData> {
+    let out: Vec<LightGraveData> = Vec.new<LightGraveData>()
+    let i: u64 = store.graves.len()
+    while i > 0u64 {
+        i -= 1u64
+        if uuid_eq(store.graves[i].owner_uuid, owner_uuid) {
+            out.push(grave_to_light(store.graves[i]))
+        }
+    }
+    out
+}
+
+/// Builds `LightPlayerData` summaries across all players with backed-up graves.
+pub fn store_player_summaries(store: DeathInfoStore) -> Vec<LightPlayerData> {
+    let out: Vec<LightPlayerData> = Vec.new<LightPlayerData>()
+    for i in 0u64..store.graves.len() {
+        let ou: Uuid128 = store.graves[i].owner_uuid
+        let st: GraveStatus = store.graves[i].status
+        let found: Option<u64> = .None
+        for j in 0u64..out.len() {
+            if uuid_eq(out[j].uuid, ou) {
+                found = .Some(j)
+                break
+            }
+        }
+        if found is .Some(j) {
+            out[j].grave_count += 1u32
+            if st == .Unclaimed { out[j].unclaimed_count += 1u32 }
+            if st == .Destroyed { out[j].destroyed_count += 1u32 }
+            if !store.graves[i].owner_name.is_empty() {
+                out[j].name = store.graves[i].owner_name.clone()
+            }
+        } else {
+            out.push(LightPlayerData {
+                uuid: ou
+                name: store.graves[i].owner_name.clone()
+                grave_count: 1u32
+                unclaimed_count: if st == .Unclaimed { 1u32 } else { 0u32 }
+                destroyed_count: if st == .Destroyed { 1u32 } else { 0u32 }
+            })
+        }
+    }
+    out
+}
+
+/// Checks and updates a fixed-size per-player `NetC2s` rate-limiter table (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn rate_limit_allow(mut buckets: [RateBucket], player_id: u32, now_tick: u64) -> bool {
+    if buckets.is_empty() || player_id == 0u32 {
+        return false
+    }
+    let slot: u64 = (player_id.to_u64() * 2654435761u64) % buckets.len()
+    let b: RateBucket = buckets[slot]
+    if b.player_id != player_id || now_tick < b.window_tick || (now_tick - b.window_tick) >= RATE_LIMIT_WINDOW_TICKS {
+        buckets[slot] = RateBucket { player_id, window_tick: now_tick, count: 1u16 }
+        return true
+    }
+    if b.count >= RATE_LIMIT_MAX_PER_SEC {
+        return false
+    }
+    buckets[slot].count = b.count + 1u16
+    true
+}
+
+/// Returns the vanilla `DamageSource.getMsgId()` for a known `damage_type_hash`, or `""` if unknown.
+@budget(max_heap_allocs: 0)
+pub fn damage_type_msg_id(h: u64) -> str {
+    if h == marrow.damage_type_hash("minecraft:fall") { "fall" }
+    else if h == marrow.damage_type_hash("minecraft:lava") { "lava" }
+    else if h == marrow.damage_type_hash("minecraft:in_fire") { "inFire" }
+    else if h == marrow.damage_type_hash("minecraft:on_fire") { "onFire" }
+    else if h == marrow.damage_type_hash("minecraft:drown") { "drown" }
+    else if h == marrow.damage_type_hash("minecraft:out_of_world") { "outOfWorld" }
+    else if h == marrow.damage_type_hash("minecraft:generic_kill") { "genericKill" }
+    else if h == marrow.damage_type_hash("minecraft:generic") { "generic" }
+    else if h == marrow.damage_type_hash("minecraft:player_attack") { "player" }
+    else if h == marrow.damage_type_hash("minecraft:mob_attack") { "mob" }
+    else if h == marrow.damage_type_hash("minecraft:arrow") { "arrow" }
+    else if h == marrow.damage_type_hash("minecraft:explosion") { "explosion" }
+    else if h == marrow.damage_type_hash("minecraft:player_explosion") { "explosion.player" }
+    else if h == marrow.damage_type_hash("minecraft:cactus") { "cactus" }
+    else if h == marrow.damage_type_hash("minecraft:in_wall") { "inWall" }
+    else if h == marrow.damage_type_hash("minecraft:starve") { "starve" }
+    else if h == marrow.damage_type_hash("minecraft:magic") { "magic" }
+    else if h == marrow.damage_type_hash("minecraft:indirect_magic") { "indirectMagic" }
+    else if h == marrow.damage_type_hash("minecraft:wither") { "wither" }
+    else if h == marrow.damage_type_hash("minecraft:lightning_bolt") { "lightningBolt" }
+    else if h == marrow.damage_type_hash("minecraft:freeze") { "freeze" }
+    else if h == marrow.damage_type_hash("minecraft:hot_floor") { "hotFloor" }
+    else if h == marrow.damage_type_hash("minecraft:fly_into_wall") { "flyIntoWall" }
+    else if h == marrow.damage_type_hash("minecraft:cramming") { "cramming" }
+    else if h == marrow.damage_type_hash("minecraft:sweet_berry_bush") { "sweetBerryBush" }
+    else if h == marrow.damage_type_hash("minecraft:thorns") { "thorns" }
+    else if h == marrow.damage_type_hash("minecraft:sonic_boom") { "sonic_boom" }
+    else if h == marrow.damage_type_hash("minecraft:stalagmite") { "stalagmite" }
+    else if h == marrow.damage_type_hash("minecraft:falling_anvil") { "anvil" }
+    else if h == marrow.damage_type_hash("minecraft:falling_block") { "fallingBlock" }
+    else if h == marrow.damage_type_hash("minecraft:trident") { "trident" }
+    else if h == marrow.damage_type_hash("minecraft:fireball") { "fireball" }
+    else if h == marrow.damage_type_hash("minecraft:dragon_breath") { "dragonBreath" }
+    else if h == marrow.damage_type_hash("minecraft:bad_respawn_point") { "badRespawnPoint" }
+    else if h == marrow.damage_type_hash("minecraft:outside_border") { "outsideBorder" }
+    else if h == marrow.damage_type_hash("minecraft:mace_smash") { "mace_smash" }
+    else { "" }
+}
+
+/// Formats a clean fallback death message from `damage_type_hash` and optional `attacker_name`
+/// (exact `CombatTracker.getDeathMessage()` / weapon name is tracked in `GAP-YIGD-02`).
+pub fn format_death_message(player_name: str, damage_type_hash: u64, attacker_name: str) -> str {
+    let p: str = if player_name.is_empty() { "Player" } else { player_name.clone() }
+    let has_atk: bool = !attacker_name.is_empty()
+    let m: str = damage_type_msg_id(damage_type_hash)
+    if m == "fall" { "$p fell from a high place" }
+    else if m == "lava" { "$p tried to swim in lava" }
+    else if m == "inFire" { "$p went up in flames" }
+    else if m == "onFire" { "$p burned to death" }
+    else if m == "drown" { "$p drowned" }
+    else if m == "outOfWorld" { "$p fell out of the world" }
+    else if m == "genericKill" { "$p was killed" }
+    else if m == "player" || m == "mob" {
+        if has_atk { "$p was slain by $attacker_name" } else { "$p was slain" }
+    }
+    else if m == "arrow" {
+        if has_atk { "$p was shot by $attacker_name" } else { "$p was shot" }
+    }
+    else if m == "trident" {
+        if has_atk { "$p was impaled by $attacker_name" } else { "$p was impaled" }
+    }
+    else if m == "fireball" {
+        if has_atk { "$p was fireballed by $attacker_name" } else { "$p was fireballed" }
+    }
+    else if m == "explosion" || m == "explosion.player" {
+        if has_atk { "$p was blown up by $attacker_name" } else { "$p blew up" }
+    }
+    else if m == "cactus" { "$p was pricked to death" }
+    else if m == "inWall" { "$p suffocated in a wall" }
+    else if m == "starve" { "$p starved to death" }
+    else if m == "magic" || m == "indirectMagic" {
+        if has_atk { "$p was killed by $attacker_name using magic" } else { "$p was killed by magic" }
+    }
+    else if m == "wither" { "$p withered away" }
+    else if m == "lightningBolt" { "$p was struck by lightning" }
+    else if m == "freeze" { "$p froze to death" }
+    else if m == "hotFloor" { "$p discovered the floor was lava" }
+    else if m == "flyIntoWall" { "$p experienced kinetic energy" }
+    else if m == "cramming" { "$p was squished too much" }
+    else if m == "sweetBerryBush" { "$p was poked to death by a sweet berry bush" }
+    else if m == "thorns" { "$p was killed trying to hurt a foe" }
+    else if m == "sonic_boom" { "$p was obliterated by a sonically-charged shriek" }
+    else if m == "stalagmite" { "$p was impaled on a stalagmite" }
+    else if m == "anvil" { "$p was squashed by a falling anvil" }
+    else if m == "fallingBlock" { "$p was squashed by a falling block" }
+    else if m == "dragonBreath" { "$p was roasted in dragon's breath" }
+    else if m == "badRespawnPoint" { "$p was killed by [Intentional Game Design]" }
+    else if m == "outsideBorder" { "$p left the confines of this world" }
+    else if m == "mace_smash" {
+        if has_atk { "$p was smashed by $attacker_name" } else { "$p was smashed" }
+    }
+    else if has_atk { "$p was slain by $attacker_name" }
+    else { "$p died" }
+}
+
+/// Formats a UUID as Minecraft SNBT int-array `[I;a,b,c,d]`.
+pub fn uuid_to_snbt_int_array(u: Uuid128) -> str {
+    let i0: i32 = u32_to_i32_bits(((u.hi >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+    let i1: i32 = u32_to_i32_bits((u.hi & 0xFFFF_FFFFu64).to_u32())
+    let i2: i32 = u32_to_i32_bits(((u.lo >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+    let i3: i32 = u32_to_i32_bits((u.lo & 0xFFFF_FFFFu64).to_u32())
+    "[I;$i0,$i1,$i2,$i3]"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn u32_to_i32_bits(v: u32) -> i32 {
+    if v <= 0x7FFF_FFFFu32 {
+        v.to_i32()
+    } else {
+        (v.to_i64() - 4294967296i64).to_i32()
+    }
+}
+
+/// Expands `${owner.name}`, `${owner.uuid}`, `${looter.name}`, and `${looter.uuid}` in `randomSpawn.spawnNbt`.
+pub fn format_random_spawn_nbt(
+    template: str,
+    owner_name: str,
+    owner_uuid: Uuid128,
+    looter_name: str,
+    looter_uuid: Uuid128,
+) -> str {
+    let on: str = if owner_name.is_empty() { "Steve" } else { owner_name.clone() }
+    let s1: str = template.replace(r"${owner.name}", on)
+    let s2: str = s1.replace(r"${owner.uuid}", uuid_to_snbt_int_array(owner_uuid))
+    let s3: str = s2.replace(r"${looter.name}", looter_name)
+    s3.replace(r"${looter.uuid}", uuid_to_snbt_int_array(looter_uuid))
+}

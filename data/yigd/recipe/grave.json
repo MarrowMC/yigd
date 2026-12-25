@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    " # ",
+    "#B#",
+    "GGG"
+  ],
+  "key": {
+    "#": "minecraft:stone",
+    "B": "minecraft:bone",
+    "G": "minecraft:gravel"
+  },
+  "result": {
+    "id": "yigd:grave",
+    "count": 1
+  }
+}

@@ -1,0 +1,187 @@
+namespace yigd
+
+// Byte-exact client codec for `MarrowMC/accessories`'s `accessories.api.v1`
+// inter-mod binary IPC contract (`API_OP_EXTRACT_DEATH_DROPS = 10` and
+// `API_OP_RESTORE_SLOTS = 11`).
+//
+// Once Marrow core exposes `Core.service_call` (`GAP-ACC-01` / `GAP-YIGD-12`),
+// `hooks.blood` invokes these frames directly against `ACCESSORIES_SERVICE_ID`
+// with zero protocol changes.
+
+/// Canonical `accessories` inter-mod service identifier.
+pub const ACCESSORIES_SERVICE_ID: str = "accessories.api.v1"
+
+/// Canonical `accessories` mod ID.
+pub const ACCESSORIES_MOD_ID: str = "accessories"
+
+/// `accessories.api.v1` protocol version byte.
+pub const ACC_API_VERSION: u8 = 1u8
+
+/// `accessories.api.v1` opcode: extract death-droppable stacks with slot paths.
+pub const ACC_OP_EXTRACT_DEATH_DROPS: u16 = 10u16
+
+/// `accessories.api.v1` opcode: restore saved `(slot_hash, index, cosmetic, stack)` entries.
+pub const ACC_OP_RESTORE_SLOTS: u16 = 11u16
+
+/// `accessories.api.v1` status: success.
+pub const ACC_STATUS_OK: u8 = 0u8
+
+/// `accessories.api.v1` response kind: `Entries`.
+pub const ACC_RESP_KIND_ENTRIES: u8 = 3u8
+
+/// Maximum slots per slot type accepted from `accessories.api.v1`.
+pub const ACC_MAX_SLOTS_PER_TYPE: u32 = 64u32
+
+/// Maximum entries encoded in one `RestoreSlots` frame.
+pub const ACC_MAX_RESTORE_BATCH: u64 = 256u64
+
+/// Maximum entries decoded from one `Entries` response frame.
+pub const ACC_MAX_RESP_ENTRIES: u64 = 512u64
+
+/// Returns `xxh64("accessories", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn accessories_mod_hash() -> u64 {
+    std.hash.xxh64(ACCESSORIES_MOD_ID, 0u64)
+}
+
+/// Encodes an `accessories.api.v1` `ExtractDeathDrops` request payload.
+pub fn acc_encode_extract_request(uuid: Uuid128, keep_inventory: bool) -> (u16, Vec<u8>) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18u64)
+    b.push_byte(ACC_API_VERSION)
+    b.push_u64_le(uuid.hi)
+    b.push_u64_le(uuid.lo)
+    b.push_byte(if keep_inventory { 1u8 } else { 0u8 })
+    (ACC_OP_EXTRACT_DEATH_DROPS, std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn acc_put_entry(mut b: std.bytes.Bytes, e: CompatSlotEntry) {
+    b.push_u64_le(e.slot_hash)
+    b.push_u32_le(e.index)
+    let fl: u8 = (if e.cosmetic { 1u8 } else { 0u8 }) | (if e.visible { 2u8 } else { 0u8 })
+    b.push_byte(fl)
+    let s: StoredStack = e.item.stack
+    if stored_is_empty(s) {
+        b.push_byte(0u8)
+        return
+    }
+    // Matches `accessories/save_codec.blood:bw_put_stack` byte-for-byte.
+    b.push_byte(1u8)
+    b.push_u64_le(s.item_hash)
+    b.push_u32_le(s.meta_id)
+    b.push_u32_le(s.count)
+    b.push_u32_le(s.damage)
+    b.push_u32_le(s.max_damage)
+    b.push_u32_le(0u32) // comp_id (re-derived from meta_id)
+    b.push_u16_le(s.max_stack)
+    b.push_u16_le(0u16) // accessories-local STACK_FLAG_* (re-derived by accessories)
+    b.push_byte(0u8)    // equip_slot
+}
+
+/// Encodes an `accessories.api.v1` `RestoreSlots` request payload (capped at `256` entries).
+pub fn acc_encode_restore_request(uuid: Uuid128, entries: [CompatSlotEntry]) -> (u16, Vec<u8>) {
+    let n: u64 = if entries.len() > ACC_MAX_RESTORE_BATCH { ACC_MAX_RESTORE_BATCH } else { entries.len() }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(19u64 + n * 48u64)
+    b.push_byte(ACC_API_VERSION)
+    b.push_u64_le(uuid.hi)
+    b.push_u64_le(uuid.lo)
+    b.push_u16_le(n.to_u16())
+    for i in 0u64..n {
+        acc_put_entry(mut b, entries[i])
+    }
+    (ACC_OP_RESTORE_SLOTS, std.bytes.Bytes.into_vec(move b))
+}
+
+/// Encodes an `accessories.api.v1` `Entries` response frame (used for contract/round-trip tests).
+pub fn acc_encode_entries_response(entries: [CompatSlotEntry]) -> Vec<u8> {
+    let n: u64 = if entries.len() > ACC_MAX_RESP_ENTRIES { ACC_MAX_RESP_ENTRIES } else { entries.len() }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + n * 48u64)
+    b.push_byte(ACC_API_VERSION)
+    b.push_byte(ACC_STATUS_OK)
+    b.push_byte(ACC_RESP_KIND_ENTRIES)
+    b.push_u16_le(n.to_u16())
+    for i in 0u64..n {
+        acc_put_entry(mut b, entries[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes an `accessories.api.v1` `Entries` response (from `ExtractDeathDrops` or `RestoreSlots` overflow).
+/// Returns `.None` on error status, wrong version/kind, truncation, or trailing bytes.
+pub fn acc_decode_entries_response(raw: [u8], default_rule: DropRule) -> Option<Vec<CompatSlotEntry>> {
+    if raw.len() < 5u64 {
+        return .None
+    }
+    if raw[0u64] != ACC_API_VERSION || raw[1u64] != ACC_STATUS_OK || raw[2u64] != ACC_RESP_KIND_ENTRIES {
+        return .None
+    }
+    let count: u64 = wire.get_u16_le(raw, 3u64).to_u64()
+    if count > ACC_MAX_RESP_ENTRIES {
+        return .None
+    }
+    let pos: u64 = 5u64
+    let mh: u64 = accessories_mod_hash()
+    let out: Vec<CompatSlotEntry> = Vec.with_capacity<CompatSlotEntry>(count)
+    let i: u64 = 0u64
+    while i < count {
+        if pos + 14u64 > raw.len() {
+            return .None
+        }
+        let slot_hash: u64 = wire.get_u64_le(raw, pos)
+        let index: u32 = wire.get_u32_le(raw, pos + 8u64)
+        let fl: u8 = raw[pos + 12u64]
+        let present: u8 = raw[pos + 13u64]
+        pos += 14u64
+        if (fl & 0xFCu8) != 0u8 || index >= ACC_MAX_SLOTS_PER_TYPE {
+            return .None
+        }
+        let st: StoredStack = if present == 0u8 {
+            stored_empty()
+        } else if present == 1u8 {
+            if pos + 33u64 > raw.len() {
+                return .None
+            }
+            let item_hash: u64 = wire.get_u64_le(raw, pos)
+            let meta_id: u32 = wire.get_u32_le(raw, pos + 8u64)
+            let cnt: u32 = wire.get_u32_le(raw, pos + 12u64)
+            let dmg: u32 = wire.get_u32_le(raw, pos + 16u64)
+            let max_dmg: u32 = wire.get_u32_le(raw, pos + 20u64)
+            let _comp_id: u32 = wire.get_u32_le(raw, pos + 24u64)
+            let max_st: u16 = wire.get_u16_le(raw, pos + 28u64)
+            let _sflags: u16 = wire.get_u16_le(raw, pos + 30u64)
+            let _eq: u8 = raw[pos + 32u64]
+            pos += 33u64
+            if item_hash == 0u64 || cnt == 0u32 || cnt > MAX_STACK_CAP || meta_id == META_ID_INVALID {
+                return .None
+            }
+            let safe_ms: u16 = if max_st == 0u16 { 1u16 } else if max_st > 99u16 { 99u16 } else { max_st }
+            StoredStack {
+                item_hash
+                meta_id
+                count: cnt
+                max_stack: safe_ms
+                flags: 0u16
+                damage: dmg
+                max_damage: max_dmg
+                soulbound_level: 0u8
+                pad: 0u8
+            }
+        } else {
+            return .None
+        }
+        if !stored_is_empty(st) && out.len() < MAX_COMPAT_ITEMS {
+            out.push(CompatSlotEntry {
+                mod_hash: mh
+                slot_hash
+                index
+                cosmetic: (fl & 1u8) != 0u8
+                visible: (fl & 2u8) != 0u8
+                item: GraveItem { stack: st, drop_rule: default_rule }
+            })
+        }
+        i += 1u64
+    }
+    if pos != raw.len() {
+        return .None
+    }
+    .Some(move out)
+}

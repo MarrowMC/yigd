@@ -1,0 +1,440 @@
+namespace yigd
+
+// End-to-end `marrow.SimHost` integration, security, and persistence tests.
+
+priv const ST_STONE: u32 = 1u32
+priv const ST_COBBLE: u32 = 2u32
+priv const ST_BEDROCK: u32 = 3u32
+priv const ST_CHEST: u32 = 4u32
+priv const ST_LAVA: u32 = 5u32
+priv const ST_WATER: u32 = 6u32
+priv const ST_GRASS: u32 = 7u32
+priv const ST_GRAVE_BASE: u32 = 100u32
+
+priv fn setup_world(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let _: bool = marrow.sim_set_dimension_name(sim, 0i32, "minecraft:overworld")
+    let _: bool = marrow.sim_set_dimension_name(sim, -1i32, "minecraft:the_nether")
+    let _: bool = marrow.sim_set_dimension_name(sim, 1i32, "minecraft:the_end")
+    let full: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let empty: [f32; 0] = []
+    marrow.sim_register_block_state(sim, ST_STONE, "minecraft:stone", true, marrow.BLOCK_KNOWN, 1.5f32, full)
+    marrow.sim_register_block_state(sim, ST_COBBLE, "minecraft:cobblestone", true, marrow.BLOCK_KNOWN, 2.0f32, full)
+    marrow.sim_register_block_state(sim, ST_BEDROCK, "minecraft:bedrock", true, marrow.BLOCK_KNOWN, -1.0f32, full)
+    marrow.sim_register_block_state(sim, ST_CHEST, "minecraft:chest", true, marrow.BLOCK_KNOWN | marrow.BLOCK_ENTITY, 2.5f32, full)
+    marrow.sim_register_block_state(sim, ST_LAVA, "minecraft:lava", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_LAVA | marrow.BLOCK_REPLACEABLE, 100.0f32, empty)
+    marrow.sim_register_block_state(sim, ST_WATER, "minecraft:water[level=0]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE | marrow.BLOCK_REPLACEABLE, 100.0f32, empty)
+    marrow.sim_register_block_state(sim, ST_GRASS, "minecraft:short_grass", true, marrow.BLOCK_KNOWN | marrow.BLOCK_REPLACEABLE, 0.0f32, empty)
+
+    let facings: [Facing; 4] = [.North, .South, .West, .East]
+    let id: u32 = ST_GRAVE_BASE
+    for fi in 0u64..4u64 {
+        for wi in 0u64..2u64 {
+            let wl: bool = wi == 1u64
+            let nm: str = grave_state_name(facings[fi], wl)
+            marrow.sim_register_block_state(sim, id, nm, fi == 0u64 && !wl, marrow.BLOCK_KNOWN, 0.8f32, full)
+            id += 1u32
+        }
+    }
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, -1i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 1i32, 0i32, 0i32, true)
+}
+
+priv fn add_player(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, name: str, x: f64, y: f64, z: f64, perm: u8) -> Uuid128 needs { marrow.WorldRead } {
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x, y, z })
+    marrow.sim_set_player_name(sim, pid, name)
+    marrow.sim_set_player_perm_level(sim, pid, perm)
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.health = 20.0f32
+    v.max_health = 20.0f32
+    v.food = 14u32
+    v.saturation = 3.5f32
+    v.flags = marrow.PLAYER_FLAG_ON_GROUND
+    v.game_mode = marrow.GAME_MODE_SURVIVAL
+    marrow.sim_set_player_vitals(sim, pid, .Some(v))
+    let .Some((hi, lo)) = marrow.WorldRead.player_uuid(pid) else { return uuid_zero() }
+    Uuid128 { hi, lo }
+}
+
+priv fn set_slot_ench(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, slot: u16, ench_id: str, lvl: u32, max_stack: u32) {
+    let det: marrow.ItemDetails = marrow.item_details_empty()
+    det.max_stack = max_stack
+    det.enchant_count = 1u32
+    det.flags = marrow.ITEM_FLAG_GLINT
+    let es: Vec<marrow.ItemEnchantment> = Vec.new<marrow.ItemEnchantment>()
+    es.push(marrow.ItemEnchantment { hash: content.id_hash_full(ench_id), level: lvl })
+    let sid: marrow.SimItemDetails = marrow.SimItemDetails {
+        details: det
+        enchantments: move es
+        display_name: ""
+        custom_name: ""
+        book_title: ""
+        book_author: ""
+        lore: Vec.new<str>()
+        pages: Vec.new<str>()
+        custom_data: ""
+    }
+    marrow.sim_set_player_item_details(sim, pid, slot, move sid)
+}
+
+priv fn sim_dropped_len(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+        st.dropped_items.len()
+    })
+}
+
+priv fn sim_is_cancelled(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+        st.event_cancelled
+    })
+}
+
+priv fn sim_set_xp(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, lvl: i32, prog: f32, total: i32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        for i in 0u64..st.players.len() {
+            if st.players[i].id == pid {
+                st.players[i].xp_level = lvl
+                st.players[i].xp_progress = prog
+                st.players[i].xp_total = total
+            }
+        }
+    })
+}
+
+priv fn sim_run_cmd(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, perm: u8, text: str) needs {
+    marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Assets, marrow.Net
+} {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.event_cancelled = false
+        st.current_command_text = text.clone()
+        let ec: marrow.EventContext = marrow.event_context_empty()
+        ec.player_id = pid
+        ec.flags = perm.to_u32()
+        st.current_event = ec
+    })
+    on_command_exec()
+}
+
+priv fn sim_sent_s2c_count(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+        st.sent.len() + st.screens.len()
+    })
+}
+
+priv fn sim_interact(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, x: i32, y: i32, z: i32) needs {
+    marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net
+} {
+    marrow.sim_set_event_cancelled(sim, false)
+    let ec: marrow.EventContext = marrow.event_context_empty()
+    ec.player_id = pid
+    ec.dim = 0i32
+    ec.x = x
+    ec.y = y
+    ec.z = z
+    ec.hand = 0u8
+    ec.block_state_id = marrow.WorldRead.get_block(0i32, x, y, z)
+    ec.block_hash = content.id_hash_full(ID_GRAVE)
+    marrow.sim_set_event_context(sim, ec)
+    on_block_interact()
+}
+
+test "SimHost: death -> soulbound/vanishing/shulker/XP -> respawn -> reload -> claim -> no double-claim" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        marrow.WorldWrite.set_block(0i32, 4i32, 63i32, 4i32, ST_STONE)
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 4i32, ST_GRASS)
+
+        let _u1: Uuid128 = add_player(sim, 1u32, "Alice", 4.5f64, 64.0f64, 4.5f64, 0u8)
+        let h_sword: u64 = content.id_hash_full("minecraft:diamond_sword")
+        let h_pick: u64 = content.id_hash_full("minecraft:diamond_pickaxe")
+        let h_curse: u64 = content.id_hash_full("minecraft:gold_ingot")
+        let h_shulker: u64 = content.id_hash_full("minecraft:shulker_box")
+        let h_helm: u64 = content.id_hash_full("minecraft:diamond_helmet")
+        let h_shield: u64 = content.id_hash_full("minecraft:shield")
+
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(h_sword, 1i64, 0x8000_0011u32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, make_slot_stack(h_pick, 1i64, 0x8000_0012u32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 3u16, make_slot_stack(h_curse, 1i64, 0x8000_0013u32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 15u16, make_slot_stack(h_shulker, 1i64, 0x8000_0014u32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 39u16, make_slot_stack(h_helm, 1i64, 0x8000_0015u32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 40u16, make_slot_stack(h_shield, 1i64, 0x8000_0016u32))
+        set_slot_ench(sim, 1u32, 2u16, ID_ENCH_SOULBOUND, 1u32, 1u32)
+        set_slot_ench(sim, 1u32, 3u16, ID_ENCH_VANISHING, 1u32, 64u32)
+        sim_set_xp(sim, 1u32, 20i32, 0.0f32, 550i32)
+
+        // keep_inventory = true must NOT create a grave or touch inventory!
+        let ev_keep: marrow.PlayerDeathEvent = marrow.sim_player_death(sim, 1u32, marrow.damage_type_hash("minecraft:fall"), ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, true)
+        on_player_death(ev_keep)
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 4i32) == ST_GRASS
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 1i64
+
+        // Real death (keep_inventory = false):
+        let ev_die: marrow.PlayerDeathEvent = marrow.sim_player_death(sim, 1u32, marrow.damage_type_hash("minecraft:fall"), ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, false)
+        on_player_death(ev_die)
+        // Zero ground drops, inventory cleared, grave block placed!
+        assert sim_dropped_len(sim) == 0u64
+        for s in 0u16..41u16 {
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, s))
+        }
+        let placed_sid: u32 = marrow.WorldRead.get_block(0i32, 4i32, 64i32, 4i32)
+        assert placed_sid >= ST_GRAVE_BASE && placed_sid < ST_GRAVE_BASE + 8u32
+
+        // Unclaimed grave cannot be broken when onBreak == false!
+        marrow.sim_set_event_cancelled(sim, false)
+        let bec: marrow.EventContext = marrow.event_context_empty()
+        bec.player_id = 1u32; bec.x = 4i32; bec.y = 64i32; bec.z = 4i32; bec.block_state_id = placed_sid
+        marrow.sim_set_event_context(sim, bec)
+        on_block_break()
+        assert sim_is_cancelled(sim)
+
+        // Save -> reload before respawn (verifies pending RespawnData & GraveRecord survive restart!).
+        on_world_save()
+        on_world_load()
+
+        // Respawn: soulbound pickaxe returns to exact slot 2!
+        let ev_rs: marrow.PlayerRespawnEvent = marrow.sim_player_respawn(sim, 1u32, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 3.5f64 }, false, false)
+        on_player_respawn(ev_rs)
+        let sb_got: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 2u16)
+        assert sb_got.key.bits == h_pick && stack_meta_id(sb_got) == 0x8000_0012u32
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 3u16))
+
+        // Clear simulated item details for empty slots and claim the grave by right-click.
+        marrow.sim_clear_player_item_details(sim, 1u32, 3u16)
+        sim_interact(sim, 1u32, 4i32, 64i32, 4i32)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).key.bits == h_sword
+        assert stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16)) == 0x8000_0011u32
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16).key.bits == h_pick
+        // Vanishing item was destroyed (NOT restored)!
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 3u16))
+        assert marrow.WorldRead.player_slot_get(1u32, 15u16).key.bits == h_shulker
+        assert stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 15u16)) == 0x8000_0014u32
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16).key.bits == h_helm
+        assert marrow.WorldRead.player_slot_get(1u32, 40u16).key.bits == h_shield
+        // Previous `short_grass` restored!
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 4i32) == ST_GRASS
+        // XP restored (vanilla reward min(20*7, 100) = 100).
+        let (_, _, xp_after) = marrow.WorldRead.player_xp(1u32)
+        assert xp_after == 100i32
+
+        // Second click MUST NOT double-claim or grant XP/items again!
+        sim_interact(sim, 1u32, 4i32, 64i32, 4i32)
+        let (_, _, xp_after2) = marrow.WorldRead.player_xp(1u32)
+        assert xp_after2 == 100i32
+        assert sim_dropped_len(sim) == 0u64
+        on_shutdown()
+    }
+}
+
+test "SimHost: void death + blockUnderGrave, lava safety, waterlogged, and chest/bedrock protection" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        let h_dirt: u64 = content.id_hash_full("minecraft:dirt")
+
+        // 1. Void death at y = -100 -> grave at y = -60 with cobblestone at y = -61.
+        let _u1: Uuid128 = add_player(sim, 1u32, "Void", 2.5f64, -100.0f64, 2.5f64, 0u8)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(h_dirt, 5i64, 0u32))
+        on_player_death(marrow.sim_player_death(sim, 1u32, marrow.damage_type_hash("minecraft:out_of_world"), ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, false))
+        assert marrow.WorldRead.get_block(0i32, 2i32, -60i32, 2i32) >= ST_GRAVE_BASE
+        assert marrow.WorldRead.get_block(0i32, 2i32, -61i32, 2i32) == ST_COBBLE
+
+        // 2. Lava death -> grave replaces lava; claiming replaces with AIR (NOT lava!).
+        marrow.WorldWrite.set_block(0i32, 6i32, 63i32, 6i32, ST_STONE)
+        marrow.WorldWrite.set_block(0i32, 6i32, 64i32, 6i32, ST_LAVA)
+        let _u2: Uuid128 = add_player(sim, 2u32, "Lava", 6.5f64, 64.0f64, 6.5f64, 0u8)
+        assert marrow.WorldWrite.set_player_slot(2u32, 0u16, make_slot_stack(h_dirt, 3i64, 0u32))
+        on_player_death(marrow.sim_player_death(sim, 2u32, marrow.damage_type_hash("minecraft:lava"), ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, false))
+        assert marrow.WorldRead.get_block(0i32, 6i32, 64i32, 6i32) >= ST_GRAVE_BASE
+        on_player_respawn(marrow.sim_player_respawn(sim, 2u32, 0i32, marrow.Vec3d { x: 6.5f64, y: 64.0f64, z: 5.5f64 }, false, false))
+        sim_interact(sim, 2u32, 6i32, 64i32, 6i32)
+        assert marrow.WorldRead.get_block(0i32, 6i32, 64i32, 6i32) == 0u32
+
+        // 3. Water death -> waterlogged grave state (odd index in ST_GRAVE_BASE..+8).
+        marrow.WorldWrite.set_block(0i32, 8i32, 63i32, 8i32, ST_STONE)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, ST_WATER)
+        let _u3: Uuid128 = add_player(sim, 3u32, "Swim", 8.5f64, 64.0f64, 8.5f64, 0u8)
+        assert marrow.WorldWrite.set_player_slot(3u32, 0u16, make_slot_stack(h_dirt, 2i64, 0u32))
+        on_player_death(marrow.sim_player_death(sim, 3u32, marrow.damage_type_hash("minecraft:drown"), ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, false))
+        let ws: u32 = marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32)
+        assert ws >= ST_GRAVE_BASE && ((ws - ST_GRAVE_BASE) % 2u32) == 1u32
+
+        // 4. Death inside a chest/bedrock block -> NEVER overwrites chest or bedrock!
+        marrow.WorldWrite.set_block(0i32, 10i32, 64i32, 10i32, ST_CHEST)
+        marrow.WorldWrite.set_block(0i32, 10i32, 63i32, 10i32, ST_BEDROCK)
+        let _u4: Uuid128 = add_player(sim, 4u32, "Safe", 10.5f64, 64.0f64, 10.5f64, 0u8)
+        assert marrow.WorldWrite.set_player_slot(4u32, 0u16, make_slot_stack(h_dirt, 1i64, 0u32))
+        on_player_death(marrow.sim_player_death(sim, 4u32, marrow.damage_type_hash("minecraft:in_wall"), ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, false))
+        assert marrow.WorldRead.get_block(0i32, 10i32, 64i32, 10i32) == ST_CHEST
+        assert marrow.WorldRead.get_block(0i32, 10i32, 63i32, 10i32) == ST_BEDROCK
+        on_shutdown()
+    }
+}
+
+test "SimHost: spoofed NetC2s and non-op /yigd commands fail closed; op restore works" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        marrow.WorldWrite.set_block(0i32, 3i32, 63i32, 3i32, ST_STONE)
+        let u_alice: Uuid128 = add_player(sim, 1u32, "Alice", 3.5f64, 64.0f64, 3.5f64, 0u8)
+        let _u_mallory: Uuid128 = add_player(sim, 2u32, "Mallory", 3.5f64, 64.0f64, 2.5f64, 0u8)
+        let _u_admin: Uuid128 = add_player(sim, 3u32, "Admin", 3.5f64, 64.0f64, 1.5f64, 4u8)
+
+        let h_dia: u64 = content.id_hash_full("minecraft:diamond")
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(h_dia, 32i64, 0u32))
+        on_player_death(marrow.sim_player_death(sim, 1u32, marrow.damage_type_hash("minecraft:generic_kill"), ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, false))
+        on_player_respawn(marrow.sim_player_respawn(sim, 1u32, 0i32, marrow.Vec3d { x: 3.5f64, y: 64.0f64, z: 5.5f64 }, false, false))
+
+        // Grab Alice's grave UUID.
+        let gid: Uuid128 = {
+            let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { assert false; return }
+            defer marrow.state_release<StateAnchor>(move lease)
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            sl[0u64].cfg.extra.grave_keys.enabled = true
+            sl[0u64].cfg.extra.grave_keys.obtainable_from_gui = true
+            sl[0u64].cfg.extra.grave_compass.clone_recovery_compass_with_gui = true
+            sl[0u64].store.graves[0u64].grave_id
+        }
+
+        // Mallory (perm 0) tries every privileged/other-owner C2S packet!
+        let ch: u64 = marrow.channel_hash(NET_CHANNEL_C2S)
+        let s2c_before: u64 = sim_sent_s2c_count(sim)
+        let attacks: [C2sPacket; 8] = [
+            .Restore { grave_id: gid, filter: filter_grave_only() },
+            .Rob { grave_id: gid, filter: filter_grave_only() },
+            .Delete { grave_id: gid },
+            .Lock { grave_id: gid, locked: false },
+            .RequestOverview { grave_id: gid },
+            .RequestSelection { owner_uuid: u_alice },
+            .RequestKey { grave_id: gid },
+            .Teleport { grave_id: gid },
+        ]
+        for i in 0u64..8u64 {
+            let raw: Vec<u8> = encode_c2s(attacks[i])
+            marrow.sim_push_packet(sim, ch, 2u32, raw.view_of())
+        }
+        // Also Alice requests compass WITHOUT holding a recovery_compass -> must be denied!
+        let rc_raw: Vec<u8> = encode_c2s(.RequestCompass { grave_id: gid })
+        marrow.sim_push_packet(sim, ch, 1u32, rc_raw.view_of())
+        // Also garbage bytes -> must not trap!
+        let junk: [u8; 5] = [0xFFu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+        marrow.sim_push_packet(sim, ch, 2u32, junk)
+        on_net_c2s()
+
+        // Zero S2C leaks to Mallory, grave still locked & unclaimed, zero items given!
+        assert sim_sent_s2c_count(sim) == s2c_before
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(2u32, 0u16))
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        {
+            let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { assert false; return }
+            defer marrow.state_release<StateAnchor>(move lease)
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            let glen: u64 = sl[0u64].store.graves.len()
+            let gst: u8 = status_to_u8(sl[0u64].store.graves[0u64].status)
+            let glk: bool = sl[0u64].store.graves[0u64].locked
+            assert glen == 1u64
+            assert gst == 0u8
+            assert glk
+        }
+
+        // Non-op `/yigd restore Alice` and `/yigd whitelist toggle` denied!
+        sim_run_cmd(sim, 2u32, 0u8, "/yigd restore Alice")
+        sim_run_cmd(sim, 2u32, 0u8, "/yigd whitelist toggle")
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+
+        // Op (perm 4) `/yigd restore Alice` succeeds and restores 32 diamonds!
+        sim_run_cmd(sim, 3u32, 4u8, "/yigd restore Alice")
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).key.bits == h_dia
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 32i64
+
+        // Second `/yigd restore Alice` does NOT dupe (already Claimed)!
+        sim_run_cmd(sim, 3u32, 4u8, "/yigd restore Alice")
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 32i64
+        on_shutdown()
+    }
+}
+
+test "SimHost: config save/load round-trip and 3D render emission" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_world(sim)
+    provide { marrow.SimHost(sim) } {
+        let c: Config = config_default()
+        c.grave.retrieve_methods.on_sneak = true
+        c.grave.claim_priority = .Inventory
+        c.exp.drop_behaviour = .Percentage
+        c.exp.drop_percentage = 75i32
+        c.exp.keep_percentage = 15i32
+        c.extra.death_scroll.enabled = true
+        c.extra.death_scroll.click_function = .TeleportToLocation
+        c.extra.grave_keys.enabled = true
+        c.extra.grave_keys.targeting = .SpecificGrave
+        c.extra.grave_compass.receive_on_respawn = true
+        c.inventory.soulbound_slots.push(0i32)
+        c.inventory.soulbound_slots.push(8i32)
+        c.respawn.respawn_effects.push(RespawnEffect { effect_name: "minecraft:resistance", effect_level: 2i32, effect_time: 200i32, show_bubbles: true })
+        config_save(c)
+        let rt: Config = config_load()
+        assert rt.grave.retrieve_methods.on_sneak
+        assert rt.grave.claim_priority == .Inventory
+        assert rt.exp.drop_behaviour == .Percentage && rt.exp.drop_percentage == 75i32 && rt.exp.keep_percentage == 15i32
+        assert rt.extra.death_scroll.enabled && rt.extra.death_scroll.click_function == .TeleportToLocation
+        assert rt.extra.grave_keys.targeting == .SpecificGrave
+        assert rt.extra.grave_compass.receive_on_respawn
+        assert rt.inventory.soulbound_slots.len() == 2u64
+        assert rt.respawn.respawn_effects.len() == 1u64 && rt.respawn.respawn_effects[0u64].effect_level == 2i32
+
+        // 3D render emits text + player_head item!
+        let scratch: RenderScratch = render_scratch_new()
+        let h: CachedHashes = cached_hashes_new()
+        let u: Uuid128 = Uuid128 { hi: 1u64, lo: 2u64 }
+        let es: [GraveRenderEntry; 1] = [GraveRenderEntry {
+            dim: 0i32, pos: BlockCoord { x: 2i32, y: 0i32, z: 2i32 }, facing: .South,
+            unclaimed: true, has_skull: true, skull_uuid: u, skull_name: "Alice", text: "Alice",
+            client_skull_meta: 0u32, skull_meta_ready: true,
+        }]
+        let sc: SyncedServerCfg = SyncedServerCfg { graves_breakable: false, glowing_graves: true, max_glowing_distance: 15i32, death_sight_distance: 64.0f64 }
+        render_graves_3d(mut scratch, es, h, rt, sc, 0i32, u, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, false)
+        assert scratch.items.len() == 1u64
+        assert scratch.text.cmds.len() == 1u64
+        assert scratch.lines.len() == 48u64 // 4 cuboids * 12 edges
+    }
+}
+test "config_clone via StateAnchor and render_active_gui save" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        {
+            let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { assert false; return }
+            defer marrow.state_release<StateAnchor>(move lease)
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            sl[0u64].ui.cfg_draft.grave.retrieve_methods.on_sneak = true
+            sl[0u64].ui.cfg_draft.extra.grave_keys.enabled = true
+            config_sanitize(mut sl[0u64].ui.cfg_draft)
+            let cloned: Config = config_clone(sl[0u64].ui.cfg_draft)
+            assert cloned.grave.retrieve_methods.on_sneak
+            assert cloned.extra.grave_keys.enabled
+            sl[0u64].cfg = config_clone(sl[0u64].ui.cfg_draft)
+            assert sl[0u64].cfg.grave.retrieve_methods.on_sneak
+            assert sl[0u64].cfg.extra.grave_keys.enabled
+            config_save(sl[0u64].cfg)
+            let rt: Config = config_load()
+            assert rt.grave.retrieve_methods.on_sneak
+            assert rt.extra.grave_keys.enabled
+        }
+        on_shutdown()
+    }
+}

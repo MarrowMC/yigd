@@ -1,0 +1,317 @@
+{
+  "parent": "minecraft:block/block",
+  "textures": {
+    "ground": "minecraft:block/gravel",
+    "stone": "minecraft:block/stone",
+    "carving": "yigd:block/grave_carving",
+    "particle": "minecraft:block/stone"
+  },
+  "elements": [
+    {
+      "name": "ground",
+      "from": [
+        0,
+        0,
+        0
+      ],
+      "to": [
+        16,
+        1,
+        16
+      ],
+      "faces": {
+        "north": {
+          "uv": [
+            0,
+            15,
+            16,
+            16
+          ],
+          "texture": "#ground",
+          "cullface": "north"
+        },
+        "east": {
+          "uv": [
+            0,
+            15,
+            16,
+            16
+          ],
+          "texture": "#ground",
+          "cullface": "east"
+        },
+        "south": {
+          "uv": [
+            0,
+            15,
+            16,
+            16
+          ],
+          "texture": "#ground",
+          "cullface": "south"
+        },
+        "west": {
+          "uv": [
+            0,
+            15,
+            16,
+            16
+          ],
+          "texture": "#ground",
+          "cullface": "west"
+        },
+        "up": {
+          "uv": [
+            0,
+            0,
+            16,
+            16
+          ],
+          "texture": "#ground"
+        },
+        "down": {
+          "uv": [
+            0,
+            0,
+            16,
+            16
+          ],
+          "texture": "#ground",
+          "cullface": "down"
+        }
+      }
+    },
+    {
+      "name": "base",
+      "from": [
+        2,
+        1,
+        10
+      ],
+      "to": [
+        14,
+        3,
+        15
+      ],
+      "faces": {
+        "north": {
+          "uv": [
+            2,
+            13,
+            14,
+            15
+          ],
+          "texture": "#stone"
+        },
+        "east": {
+          "uv": [
+            1,
+            13,
+            6,
+            15
+          ],
+          "texture": "#stone"
+        },
+        "south": {
+          "uv": [
+            2,
+            13,
+            14,
+            15
+          ],
+          "texture": "#stone"
+        },
+        "west": {
+          "uv": [
+            10,
+            13,
+            15,
+            15
+          ],
+          "texture": "#stone"
+        },
+        "up": {
+          "uv": [
+            2,
+            10,
+            14,
+            15
+          ],
+          "texture": "#stone"
+        },
+        "down": {
+          "uv": [
+            2,
+            1,
+            14,
+            6
+          ],
+          "texture": "#stone"
+        }
+      }
+    },
+    {
+      "name": "bust",
+      "from": [
+        3,
+        3,
+        11
+      ],
+      "to": [
+        13,
+        15,
+        14
+      ],
+      "faces": {
+        "north": {
+          "uv": [
+            3,
+            1,
+            13,
+            13
+          ],
+          "texture": "#stone"
+        },
+        "east": {
+          "uv": [
+            2,
+            1,
+            5,
+            13
+          ],
+          "texture": "#stone"
+        },
+        "south": {
+          "uv": [
+            3,
+            1,
+            13,
+            13
+          ],
+          "texture": "#stone"
+        },
+        "west": {
+          "uv": [
+            11,
+            1,
+            14,
+            13
+          ],
+          "texture": "#stone"
+        },
+        "up": {
+          "uv": [
+            3,
+            11,
+            13,
+            14
+          ],
+          "texture": "#stone"
+        },
+        "down": {
+          "uv": [
+            3,
+            2,
+            13,
+            5
+          ],
+          "texture": "#stone"
+        }
+      }
+    },
+    {
+      "name": "top",
+      "from": [
+        4,
+        15,
+        11
+      ],
+      "to": [
+        12,
+        16,
+        14
+      ],
+      "faces": {
+        "north": {
+          "uv": [
+            4,
+            0,
+            12,
+            1
+          ],
+          "texture": "#stone"
+        },
+        "east": {
+          "uv": [
+            2,
+            0,
+            5,
+            1
+          ],
+          "texture": "#stone"
+        },
+        "south": {
+          "uv": [
+            4,
+            0,
+            12,
+            1
+          ],
+          "texture": "#stone"
+        },
+        "west": {
+          "uv": [
+            11,
+            0,
+            14,
+            1
+          ],
+          "texture": "#stone"
+        },
+        "up": {
+          "uv": [
+            4,
+            11,
+            12,
+            14
+          ],
+          "texture": "#stone",
+          "cullface": "up"
+        },
+        "down": {
+          "uv": [
+            4,
+            2,
+            12,
+            5
+          ],
+          "texture": "#stone"
+        }
+      }
+    },
+    {
+      "name": "carving",
+      "from": [
+        3,
+        3,
+        10.96
+      ],
+      "to": [
+        13,
+        15,
+        10.98
+      ],
+      "faces": {
+        "north": {
+          "uv": [
+            3,
+            1,
+            13,
+            13
+          ],
+          "texture": "#carving"
+        }
+      }
+    }
+  ]
+}

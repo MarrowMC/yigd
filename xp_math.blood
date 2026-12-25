@@ -1,0 +1,150 @@
+namespace yigd
+
+// Exact 64-bit integer Minecraft experience math matching upstream `ExpComponent`
+// and vanilla `Player.getXpNeededForNextLevel` / `getBaseExperienceReward`,
+// avoiding `f32` drift and guarding against `drop + keep > original` XP dupes.
+
+/// Highest level whose cumulative XP fits in a signed 32-bit integer (`21863`).
+pub const MAX_I32_XP_LEVEL: i32 = 21863i32
+
+/// Maximum signed 32-bit XP total (`Integer.MAX_VALUE`).
+pub const MAX_I32_XP: i32 = 2_147_483_647i32
+
+/// Returns XP points required to advance from `level` to `level + 1`.
+@budget(max_heap_allocs: 0)
+pub fn xp_needed_for_next_level(level: i32) -> i64 {
+    let l: i64 = if level < 0i32 { 0i64 } else { level.to_i64() }
+    if l >= 30i64 {
+        112i64 + (l - 30i64) * 9i64
+    } else if l >= 15i64 {
+        37i64 + (l - 15i64) * 5i64
+    } else {
+        7i64 + l * 2i64
+    }
+}
+
+/// Returns exact cumulative XP points required to reach `level` from level `0`.
+@budget(max_heap_allocs: 0)
+pub fn xp_for_level(level: i32) -> i64 {
+    if level <= 0i32 {
+        return 0i64
+    }
+    let l: i64 = if level > 1_000_000i32 { 1_000_000i64 } else { level.to_i64() }
+    if l >= 32i64 {
+        (9i64 * l * l - 325i64 * l) / 2i64 + 2220i64
+    } else if l >= 17i64 {
+        (5i64 * l * l - 81i64 * l) / 2i64 + 360i64
+    } else {
+        l * l + 6i64 * l
+    }
+}
+
+/// Computes a player's total XP points from `(level, progress)` using exact integer
+/// level base plus rounded `progress * xp_needed_for_next_level(level)`, clamped to `0..=MAX_I32_XP`.
+@budget(max_heap_allocs: 0)
+pub fn total_xp_from_level_progress(level: i32, progress: f32) -> i32 {
+    if level <= 0i32 && !(progress > 0.0f32) {
+        return 0i32
+    }
+    let safe_lvl: i32 = if level < 0i32 { 0i32 } else if level > MAX_I32_XP_LEVEL { MAX_I32_XP_LEVEL } else { level }
+    let base: i64 = xp_for_level(safe_lvl)
+    let p: f64 = if !std.f32.is_finite(progress) || progress <= 0.0f32 {
+        0.0f64
+    } else if progress >= 1.0f32 {
+        1.0f64
+    } else {
+        progress.to_f64()
+    }
+    let need: i64 = xp_needed_for_next_level(safe_lvl)
+    let frac_f: f64 = std.f64.floor(p * need.to_f64() + 0.5f64)
+    let frac: i64 = if frac_f <= 0.0f64 {
+        0i64
+    } else if frac_f >= need.to_f64() {
+        need - 1i64
+    } else {
+        frac_f.to_i64()
+    }
+    let sum: i64 = base + frac
+    if sum <= 0i64 {
+        0i32
+    } else if sum >= MAX_I32_XP.to_i64() {
+        MAX_I32_XP
+    } else {
+        sum.to_i32()
+    }
+}
+
+/// Converts a cumulative XP point count to whole Minecraft levels via binary search.
+@budget(max_heap_allocs: 0)
+pub fn xp_to_levels(total_xp: i32) -> i32 {
+    if total_xp <= 0i32 {
+        return 0i32
+    }
+    let target: i64 = total_xp.to_i64()
+    let lo: i32 = 0i32
+    let hi: i32 = MAX_I32_XP_LEVEL
+    while lo < hi {
+        let mid: i32 = lo + (hi - lo + 1i32) / 2i32
+        if xp_for_level(mid) <= target {
+            lo = mid
+        } else {
+            hi = mid - 1i32
+        }
+    }
+    lo
+}
+
+/// Returns vanilla `Player.getBaseExperienceReward`: `min(level * 7, 100)`.
+@budget(max_heap_allocs: 0)
+pub fn vanilla_death_xp_reward(level: i32) -> i32 {
+    if level <= 0i32 {
+        return 0i32
+    }
+    if level >= 15i32 {
+        100i32
+    } else {
+        let v: i32 = level * 7i32
+        if v > 100i32 { 100i32 } else { v }
+    }
+}
+
+/// Computes `(stored_or_dropped_xp, kept_soulbound_xp)` on death using exact integer math.
+///
+/// Guarantees `stored >= 0`, `kept >= 0`, and `stored + kept <= original_xp` so
+/// misconfigured `dropPercentage + keepPercentage > 100` can never create XP on death.
+@budget(max_heap_allocs: 0)
+pub fn compute_death_xp_split(
+    original_xp: i32,
+    level: i32,
+    behaviour: ExpDropBehaviour,
+    drop_pct: i32,
+    keep_pct: i32,
+) -> (i32, i32) {
+    if original_xp <= 0i32 {
+        return (0i32, 0i32)
+    }
+    let orig: i64 = original_xp.to_i64()
+    let dp: i64 = if drop_pct <= 0i32 { 0i64 } else if drop_pct >= 100i32 { 100i64 } else { drop_pct.to_i64() }
+    let kp: i64 = if keep_pct <= 0i32 { 0i64 } else if keep_pct >= 100i32 { 100i64 } else { keep_pct.to_i64() }
+
+    let pct_drop: i64 = (orig * dp) / 100i64
+    let van_raw: i64 = vanilla_death_xp_reward(level).to_i64()
+    let van_drop: i64 = if van_raw > orig { orig } else { van_raw }
+
+    let raw_drop: i64 = match behaviour {
+        .Percentage => pct_drop,
+        .Vanilla => van_drop,
+        .BestOfBoth => if van_drop >= pct_drop { van_drop } else { pct_drop },
+        .WorstOfBoth => if van_drop <= pct_drop { van_drop } else { pct_drop },
+    }
+    let kept: i64 = (orig * kp) / 100i64
+    let max_drop: i64 = orig - kept
+    let stored: i64 = if raw_drop < 0i64 {
+        0i64
+    } else if raw_drop > max_drop {
+        max_drop
+    } else {
+        raw_drop
+    }
+    (stored.to_i32(), kept.to_i32())
+}

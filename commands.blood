@@ -1,0 +1,204 @@
+namespace yigd
+
+// Pure parser and permission-level mapper for `/yigd` (respecting `commandConfig.mainCommand`).
+//
+// Upstream subcommands (`YigdCommands.java`):
+//   /yigd                                  -> view self (GraveSelectionScreen)
+//   /yigd latest                           -> view latest unclaimed grave (GraveOverviewScreen)
+//   /yigd grave [player]                   -> view self or <player> graves
+//   /yigd moderate                         -> open PlayerSelectionScreen
+//   /yigd restore [player [x y z]]         -> restore latest (or at pos) non-claimed grave
+//   /yigd rob <player|uuid>                -> rob latest unclaimed grave of player, or grave by UUID
+//   /yigd whitelist                        -> show current list mode
+//   /yigd whitelist add <player>           -> add player to list
+//   /yigd whitelist remove <player>        -> remove player from list
+//   /yigd whitelist toggle                 -> toggle WHITELIST <-> BLACKLIST
+//   /yigd whitelist list                   -> list affected players
+//
+// Additive convenience subcommands (all strictly perm-gated):
+//   /yigd delete <uuid>                    -> delete grave backup (deletePermissionLevel)
+//   /yigd lock <uuid>                      -> lock grave (unlockPermissionLevel + owner or op)
+//   /yigd unlock <uuid>                    -> unlock grave (unlockPermissionLevel + owner or op)
+//   /yigd reload                           -> reload config/yigd.bcfg (perm >= 3)
+//   /yigd config                           -> client-side: open native ConfigScreen
+
+/// Parsed `/yigd` command invocation.
+pub enum ParsedCommand {
+    /// Not addressed to `mainCommand` (let vanilla/other mods handle it).
+    NotOurs
+    /// `/yigd` or `/yigd grave`.
+    ViewSelf
+    /// `/yigd latest`.
+    ViewLatest
+    /// `/yigd grave <player>`.
+    ViewUser { pub target: str }
+    /// `/yigd moderate`.
+    Moderate
+    /// `/yigd restore`.
+    RestoreSelf
+    /// `/yigd restore <player>`.
+    RestorePlayer { pub target: str }
+    /// `/yigd restore <player> <x> <y> <z>`.
+    RestoreAt { pub target: str, pub pos: BlockCoord }
+    /// `/yigd rob <player>`.
+    RobPlayer { pub target: str }
+    /// `/yigd rob <uuid>`.
+    RobUuid { pub grave_id: Uuid128 }
+    /// `/yigd whitelist`.
+    WhitelistShowMode
+    /// `/yigd whitelist add <target>`.
+    WhitelistAdd { pub target: str }
+    /// `/yigd whitelist remove <target>`.
+    WhitelistRemove { pub target: str }
+    /// `/yigd whitelist toggle`.
+    WhitelistToggle
+    /// `/yigd whitelist list`.
+    WhitelistList
+    /// `/yigd delete <uuid>`.
+    Delete { pub grave_id: Uuid128 }
+    /// `/yigd lock <uuid>` or `/yigd unlock <uuid>`.
+    SetLock { pub grave_id: Uuid128, pub locked: bool }
+    /// `/yigd reload`.
+    Reload
+    /// `/yigd config` (handled on client).
+    OpenConfig
+    /// Addressed to `mainCommand`, but invalid syntax.
+    Usage
+}
+
+priv fn split_ws(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let t: str = raw.trim()
+    let s: str = if t.starts_with("/") { t[1u64..t.len()].clone() } else { t }
+    let parts: Vec<str> = s.split(" ")
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].trim()
+        if !p.is_empty() && out.len() < 16u64 {
+            out.push(move p)
+        }
+    }
+    out
+}
+
+priv fn parse_coord_i32(s: str) -> Option<i32> {
+    let vo: Option<i64> = try std.num.parse_i64(s)
+    let .Some(v) = vo else { return .None }
+    if v < -30_000_000i64 || v > 30_000_000i64 { return .None }
+    .Some(v.to_i32())
+}
+
+/// Parses a raw command line (with or without leading `/`) against `main_cmd`.
+pub fn parse_yigd_command(raw: str, main_cmd: str) -> ParsedCommand {
+    if raw.len() > 512u64 {
+        return .NotOurs
+    }
+    let toks: Vec<str> = split_ws(raw)
+    if toks.is_empty() {
+        return .NotOurs
+    }
+    let root: str = if main_cmd.is_empty() { "yigd" } else { main_cmd.clone() }
+    if toks[0u64] != root {
+        return .NotOurs
+    }
+    if toks.len() == 1u64 {
+        return .ViewSelf
+    }
+    let sub: str = toks[1u64].clone()
+    if sub == "latest" {
+        if toks.len() == 2u64 { .ViewLatest } else { .Usage }
+    } else if sub == "grave" || sub == "list" {
+        if toks.len() == 2u64 {
+            .ViewSelf
+        } else if toks.len() == 3u64 {
+            .ViewUser { target: truncate_utf8(toks[2u64], MAX_NAME_BYTES) }
+        } else {
+            .Usage
+        }
+    } else if sub == "moderate" {
+        if toks.len() == 2u64 { .Moderate } else { .Usage }
+    } else if sub == "restore" {
+        if toks.len() == 2u64 {
+            .RestoreSelf
+        } else if toks.len() == 3u64 {
+            .RestorePlayer { target: truncate_utf8(toks[2u64], MAX_NAME_BYTES) }
+        } else if toks.len() == 6u64 {
+            let .Some(x) = parse_coord_i32(toks[3u64]) else { return .Usage }
+            let .Some(y) = parse_coord_i32(toks[4u64]) else { return .Usage }
+            let .Some(z) = parse_coord_i32(toks[5u64]) else { return .Usage }
+            .RestoreAt { target: truncate_utf8(toks[2u64], MAX_NAME_BYTES), pos: BlockCoord { x, y, z } }
+        } else {
+            .Usage
+        }
+    } else if sub == "rob" {
+        if toks.len() != 3u64 {
+            return .Usage
+        }
+        if uuid_parse(toks[2u64]) is .Some(u) {
+            if uuid_is_zero(u) { .Usage } else { .RobUuid { grave_id: u } }
+        } else {
+            .RobPlayer { target: truncate_utf8(toks[2u64], MAX_NAME_BYTES) }
+        }
+    } else if sub == "whitelist" {
+        if toks.len() == 2u64 {
+            .WhitelistShowMode
+        } else if toks[2u64] == "toggle" && toks.len() == 3u64 {
+            .WhitelistToggle
+        } else if toks[2u64] == "list" && toks.len() == 3u64 {
+            .WhitelistList
+        } else if toks[2u64] == "add" && toks.len() == 4u64 {
+            .WhitelistAdd { target: truncate_utf8(toks[3u64], MAX_NAME_BYTES) }
+        } else if toks[2u64] == "remove" && toks.len() == 4u64 {
+            .WhitelistRemove { target: truncate_utf8(toks[3u64], MAX_NAME_BYTES) }
+        } else {
+            .Usage
+        }
+    } else if sub == "delete" {
+        if toks.len() == 3u64 {
+            if uuid_parse(toks[2u64]) is .Some(u) {
+                if !uuid_is_zero(u) { return .Delete { grave_id: u } }
+            }
+        }
+        .Usage
+    } else if sub == "lock" || sub == "unlock" {
+        if toks.len() == 3u64 {
+            if uuid_parse(toks[2u64]) is .Some(u) {
+                if !uuid_is_zero(u) { return .SetLock { grave_id: u, locked: sub == "lock" } }
+            }
+        }
+        .Usage
+    } else if sub == "reload" {
+        if toks.len() == 2u64 { .Reload } else { .Usage }
+    } else if sub == "config" {
+        if toks.len() == 2u64 { .OpenConfig } else { .Usage }
+    } else {
+        .Usage
+    }
+}
+
+/// Returns the required permission level (`0..=4`) for `cmd` (taking `max(base, sub)`).
+@budget(max_heap_allocs: 0)
+pub fn command_required_perm(cc: CommandConfig, cmd: ParsedCommand) -> u8 {
+    let sub: u8 = match cmd {
+        .NotOurs => 0u8,
+        .ViewSelf => cc.view_self_permission_level,
+        .ViewLatest => cc.view_latest_permission_level,
+        .ViewUser { .. } => cc.view_user_permission_level,
+        .Moderate => cc.view_all_permission_level,
+        .RestoreSelf => cc.restore_permission_level,
+        .RestorePlayer { .. } => cc.restore_permission_level,
+        .RestoreAt { .. } => cc.restore_permission_level,
+        .RobPlayer { .. } => cc.rob_permission_level,
+        .RobUuid { .. } => cc.rob_permission_level,
+        .WhitelistShowMode => cc.whitelist_permission_level,
+        .WhitelistAdd { .. } => cc.whitelist_permission_level,
+        .WhitelistRemove { .. } => cc.whitelist_permission_level,
+        .WhitelistToggle => cc.whitelist_permission_level,
+        .WhitelistList => cc.whitelist_permission_level,
+        .Delete { .. } => cc.delete_permission_level,
+        .SetLock { .. } => cc.unlock_permission_level,
+        .Reload => 3u8,
+        .OpenConfig => 0u8,
+        .Usage => cc.base_permission_level,
+    }
+    if cc.base_permission_level > sub { cc.base_permission_level } else { sub }
+}

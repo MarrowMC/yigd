@@ -1,0 +1,39 @@
+// Unofficial Marrow port of B1n-ry/Youre-in-grave-danger (MIT).
+// Not made by, endorsed by, or affiliated with B1n_ry.
+Mod {
+    id: "yigd"
+    name: "You're in Grave Danger (Unofficial Marrow Port)"
+    version: "0.0.1"
+    side: .Both
+    sdk: "^0.3.6"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["MarrowMC contributors"]
+    repo: "https://github.com/MarrowMC/yigd"
+    caps: [.Render, .WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .ServerTick,
+        .ClientTick,
+        .Input,
+        .PlayerJoin,
+        .PlayerLeave,
+        .PlayerDeath,
+        .PlayerRespawn,
+        .BlockPlace,
+        .BlockBreak,
+        .BlockInteract,
+        .WorldLoad,
+        .WorldSave,
+        .WorldRenderInstanced,
+        .Hud2d,
+        .NetC2s,
+        .NetS2c,
+        .ItemAction,
+        .ConfigReload,
+        .CommandExec,
+        .ClientCommand,
+    ]
+    deps: []
+}

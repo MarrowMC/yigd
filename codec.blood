@@ -1,0 +1,1143 @@
+namespace yigd
+
+// Versioned, BLAKE3-checksummed `.msav` persistence codecs (main `DeathInfoStore`
+// and Blood-range `MCP1` `ComponentInternTable`) plus fail-closed `NetC2s` and
+// `NetS2c` binary packet codecs.
+
+/// Magic bytes `"YIGD"` (`0x44474959` LE) for `SAVE_KEY_MAIN`.
+pub const SAVE_MAIN_MAGIC: u32 = 0x4447_4959u32
+
+/// Magic bytes `"YMET"` (`0x54454D59` LE) for `SAVE_KEY_META`.
+pub const SAVE_META_MAGIC: u32 = 0x5445_4D59u32
+
+/// Save format version.
+pub const SAVE_VERSION: u16 = 1u16
+
+/// Trailing BLAKE3-256 checksum length in bytes.
+pub const SAVE_HASH_BYTES: u64 = 32u64
+
+/// Maximum accepted `SAVE_KEY_MAIN` blob size (`16 MiB`).
+pub const SAVE_MAIN_MAX_BYTES: u64 = 16_777_216u64
+
+/// Maximum accepted `SAVE_KEY_META` blob size (`16 MiB`).
+pub const SAVE_META_MAX_BYTES: u64 = 16_777_216u64
+
+/// Network protocol version byte.
+pub const NET_VERSION: u8 = 1u8
+
+/// Maximum `NetC2s` payload length (all C2S packets are tiny fixed-size control frames).
+pub const NET_C2S_MAX_BYTES: u64 = 128u64
+
+/// Maximum `NetS2c` payload length (fits comfortably inside `wire.PACKET_MAX_PAYLOAD_BYTES`).
+pub const NET_S2C_MAX_BYTES: u64 = 120_000u64
+
+/// Maximum exported `MCP1` bytes attached to one `GraveOverviewS2C` packet.
+pub const NET_OVERVIEW_META_BUDGET: u64 = 96_000u64
+
+// C2S opcodes (all 9 upstream packets + op-gated TeleportGrave).
+priv const C2S_RESTORE: u8 = 1u8
+priv const C2S_ROB: u8 = 2u8
+priv const C2S_DELETE: u8 = 3u8
+priv const C2S_LOCK: u8 = 4u8
+priv const C2S_REQ_KEY: u8 = 5u8
+priv const C2S_REQ_COMPASS: u8 = 6u8
+priv const C2S_REQ_OVERVIEW: u8 = 7u8
+priv const C2S_REQ_SELECTION: u8 = 8u8
+priv const C2S_UPDATE_CONFIG: u8 = 9u8
+priv const C2S_TELEPORT: u8 = 10u8
+
+// S2C opcodes (all 4 upstream packets + in-world 3D grave render sync).
+priv const S2C_OVERVIEW: u8 = 1u8
+priv const S2C_SELECTION: u8 = 2u8
+priv const S2C_PLAYERS: u8 = 3u8
+priv const S2C_SYNC_CONFIG: u8 = 4u8
+priv const S2C_RENDER_FULL: u8 = 5u8
+priv const S2C_RENDER_UPSERT: u8 = 6u8
+priv const S2C_RENDER_REMOVE: u8 = 7u8
+
+/// Exported `(server_meta_id, mcp1_bytes)` pair sent inside `GraveOverviewS2C`.
+pub struct ExportedMeta {
+    /// Server-side `meta_id` referenced by `GraveRecord.inventory`.
+    pub meta_id: u32
+    /// Redacted canonical `MCP1` bytes (from `WorldRead.component_export`).
+    pub bytes: Vec<u8>
+}
+
+/// Permission/feature flags sent with `GraveOverviewS2C`.
+@derive(Copy, Eq)
+pub struct OverviewPerms {
+    /// Caller may click Restore.
+    pub can_restore: bool
+    /// Caller may click Rob.
+    pub can_rob: bool
+    /// Caller may click Delete.
+    pub can_delete: bool
+    /// Caller may toggle Lock/Unlock.
+    pub can_unlock: bool
+    /// Caller may click Create Grave Key.
+    pub obtainable_keys: bool
+    /// Caller may click Create Grave Compass.
+    pub obtainable_compass: bool
+    /// Caller may click Teleport (op `>= 2`).
+    pub can_teleport: bool
+}
+
+/// Server-to-client synced gameplay/render caps (matches upstream `SyncConfigS2CPacket`).
+@derive(Copy, Eq)
+pub struct SyncedServerCfg {
+    /// Server `retrieveMethods.onBreak`.
+    pub graves_breakable: bool
+    /// Server `graveRendering.useGlowingEffect`.
+    pub glowing_graves: bool
+    /// Server `graveRendering.glowingDistance`.
+    pub max_glowing_distance: i32
+    /// Server `extraFeatures.deathSightEnchant.range`.
+    pub death_sight_distance: f64
+}
+
+/// Typed client-to-server packet.
+pub enum C2sPacket {
+    /// Restore filtered items from `grave_id` to its online owner.
+    Restore { pub grave_id: Uuid128, pub filter: DropRuleFilter }
+    /// Rob filtered items from `grave_id` into the sender's inventory.
+    Rob { pub grave_id: Uuid128, pub filter: DropRuleFilter }
+    /// Delete `grave_id` from backup store and world.
+    Delete { pub grave_id: Uuid128 }
+    /// Set `locked` state of `grave_id`.
+    Lock { pub grave_id: Uuid128, pub locked: bool }
+    /// Request a bound `yigd:grave_key` for `grave_id`.
+    RequestKey { pub grave_id: Uuid128 }
+    /// Request a Grave Compass for `grave_id` (requires `recovery_compass`).
+    RequestCompass { pub grave_id: Uuid128 }
+    /// Request `GraveOverviewScreen` for `grave_id`.
+    RequestOverview { pub grave_id: Uuid128 }
+    /// Request `GraveSelectionScreen` for `owner_uuid`.
+    RequestSelection { pub owner_uuid: Uuid128 }
+    /// Sync sender's `claimPriority` and `robPriority`.
+    UpdateConfig { pub claim: ClaimPriority, pub rob: ClaimPriority }
+    /// Op-only teleport to `grave_id`.
+    Teleport { pub grave_id: Uuid128 }
+}
+
+/// Typed server-to-client packet.
+pub enum S2cPacket {
+    /// Open or refresh `GraveOverviewScreen`.
+    Overview { pub grave: GraveRecord, pub perms: OverviewPerms, pub metas: Vec<ExportedMeta> }
+    /// Open `GraveSelectionScreen`.
+    Selection { pub owner_uuid: Uuid128, pub owner_name: str, pub graves: Vec<LightGraveData> }
+    /// Open `PlayerSelectionScreen`.
+    Players { pub players: Vec<LightPlayerData> }
+    /// Sync server config caps.
+    SyncConfig { pub cfg: SyncedServerCfg }
+    /// Replace client's 3D grave render table.
+    RenderFull { pub entries: Vec<GraveRenderEntry> }
+    /// Insert or update one 3D grave render entry.
+    RenderUpsert { pub entry: GraveRenderEntry }
+    /// Remove one 3D grave render entry at `(dim, pos)`.
+    RenderRemove { pub dim: i32, pub pos: BlockCoord }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level bounded binary reader/writer helpers
+// ---------------------------------------------------------------------------
+
+priv fn w_i32(mut b: std.bytes.Bytes, v: i32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn w_i64(mut b: std.bytes.Bytes, v: i64) {
+    let tmp: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn w_f32(mut b: std.bytes.Bytes, v: f32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_f32_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn w_f64(mut b: std.bytes.Bytes, v: f64) {
+    let tmp: [u8; 8] = [0u8; 8]
+    wire.put_f64_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn w_uuid(mut b: std.bytes.Bytes, u: Uuid128) {
+    b.push_u64_le(u.hi)
+    b.push_u64_le(u.lo)
+}
+
+priv fn w_coord(mut b: std.bytes.Bytes, c: BlockCoord) {
+    w_i32(mut b, c.x)
+    w_i32(mut b, c.y)
+    w_i32(mut b, c.z)
+}
+
+priv fn w_str(mut b: std.bytes.Bytes, s: str, max_len: u64) {
+    let t: str = truncate_utf8(s, max_len)
+    b.push_u16_le(t.len().to_u16())
+    b.push_str(t)
+}
+
+priv fn w_time(mut b: std.bytes.Bytes, tp: TimePoint) {
+    w_i64(mut b, tp.game_time)
+    w_i64(mut b, tp.day_time)
+    w_i32(mut b, tp.year)
+    b.push_byte(tp.month)
+    b.push_byte(tp.day)
+    b.push_byte(tp.hour)
+    b.push_byte(tp.minute)
+}
+
+priv fn w_stack(mut b: std.bytes.Bytes, s: StoredStack) {
+    if stored_is_empty(s) {
+        b.push_byte(0u8)
+        return
+    }
+    b.push_byte(1u8)
+    b.push_u64_le(s.item_hash)
+    b.push_u32_le(s.meta_id)
+    b.push_u32_le(s.count)
+    b.push_u16_le(s.max_stack)
+    b.push_u16_le(s.flags & SF_MASK)
+    b.push_u32_le(s.damage)
+    b.push_u32_le(s.max_damage)
+    b.push_byte(s.soulbound_level)
+}
+
+priv fn w_inv(mut b: std.bytes.Bytes, inv: InventoryData) {
+    b.push_u16_le(inv.main_size)
+    b.push_u16_le(inv.armor_size)
+    b.push_u16_le(inv.offhand_size)
+    let total: u64 = if inv.items.len() > INV_TOTAL_SIZE + MAX_EXTRA_ITEMS {
+        INV_TOTAL_SIZE + MAX_EXTRA_ITEMS
+    } else {
+        inv.items.len()
+    }
+    b.push_u16_le(total.to_u16())
+    let non_empty: u16 = 0u16
+    for i in 0u64..total {
+        if !stored_is_empty(inv.items[i].stack) {
+            non_empty += 1u16
+        }
+    }
+    b.push_u16_le(non_empty)
+    for i in 0u64..total {
+        let gi: GraveItem = inv.items[i]
+        if !stored_is_empty(gi.stack) {
+            b.push_u16_le(i.to_u16())
+            b.push_byte(drop_rule_to_u8(gi.drop_rule))
+            w_stack(mut b, gi.stack)
+        }
+    }
+    let cn: u64 = if inv.compat.len() > MAX_COMPAT_ITEMS { MAX_COMPAT_ITEMS } else { inv.compat.len() }
+    b.push_u16_le(cn.to_u16())
+    for i in 0u64..cn {
+        let ce: CompatSlotEntry = inv.compat[i]
+        b.push_u64_le(ce.mod_hash)
+        b.push_u64_le(ce.slot_hash)
+        b.push_u32_le(ce.index)
+        let fl: u8 = (if ce.cosmetic { 1u8 } else { 0u8 }) | (if ce.visible { 2u8 } else { 0u8 })
+        b.push_byte(fl)
+        b.push_byte(drop_rule_to_u8(ce.item.drop_rule))
+        w_stack(mut b, ce.item.stack)
+    }
+}
+
+priv fn w_grave(mut b: std.bytes.Bytes, g: GraveRecord) {
+    w_uuid(mut b, g.grave_id)
+    w_uuid(mut b, g.owner_uuid)
+    w_str(mut b, g.owner_name, MAX_NAME_BYTES)
+    w_uuid(mut b, g.killer_uuid)
+    w_i32(mut b, g.dim)
+    w_str(mut b, g.dim_name, MAX_ID_BYTES)
+    w_coord(mut b, g.pos)
+    b.push_byte(facing_to_u8(g.facing))
+    let fl: u8 = (if g.waterlogged { 1u8 } else { 0u8 })
+        | (if g.block_placed { 2u8 } else { 0u8 })
+        | (if g.locked { 4u8 } else { 0u8 })
+        | (if g.xp_claimed { 8u8 } else { 0u8 })
+    b.push_byte(fl)
+    b.push_byte(status_to_u8(g.status))
+    w_str(mut b, g.previous_state, MAX_ID_BYTES)
+    w_str(mut b, g.death_message, MAX_TEXT_BYTES)
+    w_time(mut b, g.creation_time)
+    w_i32(mut b, g.exp.stored_xp)
+    w_i32(mut b, g.exp.original_xp)
+    w_inv(mut b, g.inventory)
+}
+
+priv fn w_render_entry(mut b: std.bytes.Bytes, e: GraveRenderEntry) {
+    w_i32(mut b, e.dim)
+    w_coord(mut b, e.pos)
+    b.push_byte(facing_to_u8(e.facing))
+    let fl: u8 = (if e.unclaimed { 1u8 } else { 0u8 }) | (if e.has_skull { 2u8 } else { 0u8 })
+    b.push_byte(fl)
+    w_uuid(mut b, e.skull_uuid)
+    w_str(mut b, e.skull_name, MAX_NAME_BYTES)
+    w_str(mut b, e.text, MAX_TEXT_BYTES)
+}
+
+priv fn r_u8(raw: [u8], mut pos: u64) -> Option<u8> {
+    if pos + 1u64 > raw.len() { return .None }
+    let v: u8 = raw[pos]
+    pos += 1u64
+    .Some(v)
+}
+
+priv fn r_u16(raw: [u8], mut pos: u64) -> Option<u16> {
+    if pos + 2u64 > raw.len() { return .None }
+    let v: u16 = wire.get_u16_le(raw, pos)
+    pos += 2u64
+    .Some(v)
+}
+
+priv fn r_u32(raw: [u8], mut pos: u64) -> Option<u32> {
+    if pos + 4u64 > raw.len() { return .None }
+    let v: u32 = wire.get_u32_le(raw, pos)
+    pos += 4u64
+    .Some(v)
+}
+
+priv fn r_u64(raw: [u8], mut pos: u64) -> Option<u64> {
+    if pos + 8u64 > raw.len() { return .None }
+    let v: u64 = wire.get_u64_le(raw, pos)
+    pos += 8u64
+    .Some(v)
+}
+
+priv fn r_i32(raw: [u8], mut pos: u64) -> Option<i32> {
+    if pos + 4u64 > raw.len() { return .None }
+    let v: i32 = wire.get_i32_le(raw, pos)
+    pos += 4u64
+    .Some(v)
+}
+
+priv fn r_i64(raw: [u8], mut pos: u64) -> Option<i64> {
+    if pos + 8u64 > raw.len() { return .None }
+    let v: i64 = wire.get_i64_le(raw, pos)
+    pos += 8u64
+    .Some(v)
+}
+
+priv fn r_f32(raw: [u8], mut pos: u64) -> Option<f32> {
+    if pos + 4u64 > raw.len() { return .None }
+    let v: f32 = wire.get_f32_le(raw, pos)
+    pos += 4u64
+    if !std.f32.is_finite(v) { return .None }
+    .Some(v)
+}
+
+priv fn r_f64(raw: [u8], mut pos: u64) -> Option<f64> {
+    if pos + 8u64 > raw.len() { return .None }
+    let v: f64 = wire.get_f64_le(raw, pos)
+    pos += 8u64
+    if !std.f64.is_finite(v) { return .None }
+    .Some(v)
+}
+
+priv fn r_uuid(raw: [u8], mut pos: u64) -> Option<Uuid128> {
+    let .Some(hi) = r_u64(raw, mut pos) else { return .None }
+    let .Some(lo) = r_u64(raw, mut pos) else { return .None }
+    .Some(Uuid128 { hi, lo })
+}
+
+priv fn r_coord(raw: [u8], mut pos: u64) -> Option<BlockCoord> {
+    let .Some(x) = r_i32(raw, mut pos) else { return .None }
+    let .Some(y) = r_i32(raw, mut pos) else { return .None }
+    let .Some(z) = r_i32(raw, mut pos) else { return .None }
+    .Some(BlockCoord { x, y, z })
+}
+
+priv fn r_str(raw: [u8], mut pos: u64, max_len: u64) -> Option<str> {
+    let .Some(n16) = r_u16(raw, mut pos) else { return .None }
+    let n: u64 = n16.to_u64()
+    if n > max_len || pos + n > raw.len() { return .None }
+    let .Ok(s) = (try std.text.from_utf8_slice(raw[pos..(pos + n)])) else { return .None }
+    pos += n
+    .Some(move s)
+}
+
+priv fn r_time(raw: [u8], mut pos: u64) -> Option<TimePoint> {
+    let .Some(gt) = r_i64(raw, mut pos) else { return .None }
+    let .Some(dt) = r_i64(raw, mut pos) else { return .None }
+    let .Some(yr) = r_i32(raw, mut pos) else { return .None }
+    let .Some(mo) = r_u8(raw, mut pos) else { return .None }
+    let .Some(dy) = r_u8(raw, mut pos) else { return .None }
+    let .Some(hr) = r_u8(raw, mut pos) else { return .None }
+    let .Some(mn) = r_u8(raw, mut pos) else { return .None }
+    if mo < 1u8 || mo > 12u8 || dy < 1u8 || dy > 31u8 || hr > 23u8 || mn > 59u8 {
+        return .None
+    }
+    .Some(TimePoint { game_time: gt, day_time: dt, year: yr, month: mo, day: dy, hour: hr, minute: mn })
+}
+
+priv fn r_stack(raw: [u8], mut pos: u64) -> Option<StoredStack> {
+    let .Some(tag) = r_u8(raw, mut pos) else { return .None }
+    if tag == 0u8 {
+        return .Some(stored_empty())
+    }
+    if tag != 1u8 {
+        return .None
+    }
+    let .Some(ih) = r_u64(raw, mut pos) else { return .None }
+    let .Some(mid) = r_u32(raw, mut pos) else { return .None }
+    let .Some(cnt) = r_u32(raw, mut pos) else { return .None }
+    let .Some(ms) = r_u16(raw, mut pos) else { return .None }
+    let .Some(fl) = r_u16(raw, mut pos) else { return .None }
+    let .Some(dmg) = r_u32(raw, mut pos) else { return .None }
+    let .Some(mdmg) = r_u32(raw, mut pos) else { return .None }
+    let .Some(sbl) = r_u8(raw, mut pos) else { return .None }
+    if ih == 0u64 || cnt == 0u32 || cnt > MAX_STACK_CAP || ms == 0u16 || ms > 99u16 || (fl & (~SF_MASK)) != 0u16 || mid == META_ID_INVALID {
+        return .None
+    }
+    .Some(StoredStack {
+        item_hash: ih
+        meta_id: mid
+        count: cnt
+        max_stack: ms
+        flags: fl
+        damage: dmg
+        max_damage: mdmg
+        soulbound_level: sbl
+        pad: 0u8
+    })
+}
+
+priv fn r_inv(raw: [u8], mut pos: u64) -> Option<InventoryData> {
+    let .Some(ms) = r_u16(raw, mut pos) else { return .None }
+    let .Some(asz) = r_u16(raw, mut pos) else { return .None }
+    let .Some(osz) = r_u16(raw, mut pos) else { return .None }
+    let .Some(total16) = r_u16(raw, mut pos) else { return .None }
+    let .Some(ne16) = r_u16(raw, mut pos) else { return .None }
+    let total: u64 = total16.to_u64()
+    let ne: u64 = ne16.to_u64()
+    if ms > 128u16 || asz > 16u16 || osz > 16u16 || total > INV_TOTAL_SIZE + MAX_EXTRA_ITEMS || ne > total {
+        return .None
+    }
+    let items: Vec<GraveItem> = Vec.filled<GraveItem>(total, grave_item_empty())
+    let i: u64 = 0u64
+    while i < ne {
+        let .Some(si16) = r_u16(raw, mut pos) else { return .None }
+        let .Some(drb) = r_u8(raw, mut pos) else { return .None }
+        let .Some(dr) = drop_rule_from_u8(drb) else { return .None }
+        let .Some(st) = r_stack(raw, mut pos) else { return .None }
+        let si: u64 = si16.to_u64()
+        if si >= total { return .None }
+        items[si] = GraveItem { stack: st, drop_rule: dr }
+        i += 1u64
+    }
+    let .Some(cn16) = r_u16(raw, mut pos) else { return .None }
+    let cn: u64 = cn16.to_u64()
+    if cn > MAX_COMPAT_ITEMS { return .None }
+    let compat: Vec<CompatSlotEntry> = Vec.with_capacity<CompatSlotEntry>(cn)
+    let j: u64 = 0u64
+    while j < cn {
+        let .Some(mh) = r_u64(raw, mut pos) else { return .None }
+        let .Some(sh) = r_u64(raw, mut pos) else { return .None }
+        let .Some(idx) = r_u32(raw, mut pos) else { return .None }
+        let .Some(fl) = r_u8(raw, mut pos) else { return .None }
+        let .Some(drb) = r_u8(raw, mut pos) else { return .None }
+        let .Some(dr) = drop_rule_from_u8(drb) else { return .None }
+        let .Some(st) = r_stack(raw, mut pos) else { return .None }
+        if (fl & 0xFCu8) != 0u8 { return .None }
+        compat.push(CompatSlotEntry {
+            mod_hash: mh
+            slot_hash: sh
+            index: idx
+            cosmetic: (fl & 1u8) != 0u8
+            visible: (fl & 2u8) != 0u8
+            item: GraveItem { stack: st, drop_rule: dr }
+        })
+        j += 1u64
+    }
+    .Some(InventoryData { items: move items, compat: move compat, main_size: ms, armor_size: asz, offhand_size: osz })
+}
+
+priv fn r_grave(raw: [u8], mut pos: u64) -> Option<GraveRecord> {
+    let .Some(gid) = r_uuid(raw, mut pos) else { return .None }
+    let .Some(oid) = r_uuid(raw, mut pos) else { return .None }
+    let .Some(onm) = r_str(raw, mut pos, MAX_NAME_BYTES) else { return .None }
+    let .Some(kid) = r_uuid(raw, mut pos) else { return .None }
+    let .Some(dim) = r_i32(raw, mut pos) else { return .None }
+    let .Some(dnm) = r_str(raw, mut pos, MAX_ID_BYTES) else { return .None }
+    let .Some(coord) = r_coord(raw, mut pos) else { return .None }
+    let .Some(fb) = r_u8(raw, mut pos) else { return .None }
+    let .Some(facing) = facing_from_u8(fb) else { return .None }
+    let .Some(fl) = r_u8(raw, mut pos) else { return .None }
+    if (fl & 0xF0u8) != 0u8 { return .None }
+    let .Some(sb) = r_u8(raw, mut pos) else { return .None }
+    let .Some(status) = status_from_u8(sb) else { return .None }
+    let .Some(prev) = r_str(raw, mut pos, MAX_ID_BYTES) else { return .None }
+    let .Some(msg) = r_str(raw, mut pos, MAX_TEXT_BYTES) else { return .None }
+    let .Some(tp) = r_time(raw, mut pos) else { return .None }
+    let .Some(sxp) = r_i32(raw, mut pos) else { return .None }
+    let .Some(oxp) = r_i32(raw, mut pos) else { return .None }
+    if sxp < 0i32 || oxp < 0i32 || uuid_is_zero(gid) { return .None }
+    let .Some(inv) = r_inv(raw, mut pos) else { return .None }
+    .Some(GraveRecord {
+        grave_id: gid
+        owner_uuid: oid
+        owner_name: move onm
+        killer_uuid: kid
+        dim
+        dim_name: move dnm
+        pos: coord
+        facing
+        waterlogged: (fl & 1u8) != 0u8
+        block_placed: (fl & 2u8) != 0u8
+        previous_state: move prev
+        death_message: move msg
+        status
+        locked: (fl & 4u8) != 0u8
+        creation_time: tp
+        inventory: move inv
+        exp: ExpData { stored_xp: sxp, original_xp: oxp }
+        xp_claimed: (fl & 8u8) != 0u8
+        place_grace_ticks: 0u8
+    })
+}
+
+priv fn r_render_entry(raw: [u8], mut pos: u64) -> Option<GraveRenderEntry> {
+    let .Some(dim) = r_i32(raw, mut pos) else { return .None }
+    let .Some(coord) = r_coord(raw, mut pos) else { return .None }
+    let .Some(fb) = r_u8(raw, mut pos) else { return .None }
+    let .Some(facing) = facing_from_u8(fb) else { return .None }
+    let .Some(fl) = r_u8(raw, mut pos) else { return .None }
+    if (fl & 0xFCu8) != 0u8 { return .None }
+    let .Some(su) = r_uuid(raw, mut pos) else { return .None }
+    let .Some(sn) = r_str(raw, mut pos, MAX_NAME_BYTES) else { return .None }
+    let .Some(tx) = r_str(raw, mut pos, MAX_TEXT_BYTES) else { return .None }
+    .Some(GraveRenderEntry {
+        dim
+        pos: coord
+        facing
+        unclaimed: (fl & 1u8) != 0u8
+        has_skull: (fl & 2u8) != 0u8
+        skull_uuid: su
+        skull_name: move sn
+        text: move tx
+        client_skull_meta: 0u32
+        skull_meta_ready: false
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hash32_eq(a: [u8; 32], raw: [u8], off: u64) -> bool {
+    if off + 32u64 > raw.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0u64..32u64 {
+        diff = diff | (a[i] ^ raw[off + i])
+    }
+    diff == 0u8
+}
+
+priv fn append_blake3(mut b: std.bytes.Bytes) {
+    let h: [u8; 32] = std.hash.blake3(b.view_of())
+    b.push_bytes(h)
+}
+
+// ---------------------------------------------------------------------------
+// `.msav` persistence codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes `DeathInfoStore` into a BLAKE3-256-checksummed binary `.msav` blob.
+pub fn encode_store(store: DeathInfoStore) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + store.graves.len() * 256u64)
+    b.push_u32_le(SAVE_MAIN_MAGIC)
+    b.push_u16_le(SAVE_VERSION)
+    b.push_u16_le(0u16)
+    b.push_u64_le(store.next_seq)
+    b.push_byte(if store.list_mode == .Whitelist { 1u8 } else { 0u8 })
+
+    let gn: u64 = if store.graves.len() > HARD_MAX_TOTAL_GRAVES { HARD_MAX_TOTAL_GRAVES } else { store.graves.len() }
+    b.push_u32_le(gn.to_u32())
+    for i in 0u64..gn {
+        w_grave(mut b, store.graves[i])
+    }
+
+    let rn: u64 = if store.respawns.len() > 2048u64 { 2048u64 } else { store.respawns.len() }
+    b.push_u32_le(rn.to_u32())
+    for i in 0u64..rn {
+        w_uuid(mut b, store.respawns[i].owner_uuid)
+        w_str(mut b, store.respawns[i].owner_name, MAX_NAME_BYTES)
+        w_inv(mut b, store.respawns[i].soulbound_inv)
+        w_i32(mut b, store.respawns[i].soulbound_xp)
+        w_i32(mut b, store.respawns[i].reset_hp)
+        w_i32(mut b, store.respawns[i].reset_hunger)
+        w_f32(mut b, store.respawns[i].reset_saturation)
+        let en: u64 = if store.respawns[i].effects.len() > 32u64 { 32u64 } else { store.respawns[i].effects.len() }
+        b.push_u16_le(en.to_u16())
+        for j in 0u64..en {
+            w_str(mut b, store.respawns[i].effects[j].effect_name, MAX_ID_BYTES)
+            w_i32(mut b, store.respawns[i].effects[j].effect_level)
+            w_i32(mut b, store.respawns[i].effects[j].effect_time)
+            b.push_byte(if store.respawns[i].effects[j].show_bubbles { 1u8 } else { 0u8 })
+        }
+        b.push_byte(if store.respawns[i].grave_generated { 1u8 } else { 0u8 })
+        w_uuid(mut b, store.respawns[i].grave_id)
+    }
+
+    let dn: u64 = if store.deco_graves.len() > HARD_MAX_DECO_GRAVES { HARD_MAX_DECO_GRAVES } else { store.deco_graves.len() }
+    b.push_u32_le(dn.to_u32())
+    for i in 0u64..dn {
+        w_i32(mut b, store.deco_graves[i].dim)
+        w_coord(mut b, store.deco_graves[i].pos)
+        b.push_byte(facing_to_u8(store.deco_graves[i].facing))
+        w_str(mut b, store.deco_graves[i].text, MAX_TEXT_BYTES)
+        w_uuid(mut b, store.deco_graves[i].skull_uuid)
+        w_str(mut b, store.deco_graves[i].skull_name, MAX_NAME_BYTES)
+    }
+
+    let ln: u64 = if store.affected_players.len() > MAX_LIST_PLAYERS { MAX_LIST_PLAYERS } else { store.affected_players.len() }
+    b.push_u32_le(ln.to_u32())
+    for i in 0u64..ln {
+        w_uuid(mut b, store.affected_players[i].uuid)
+        w_str(mut b, store.affected_players[i].name, MAX_NAME_BYTES)
+    }
+
+    let pn: u64 = if store.pending_robberies.len() > MAX_PENDING_ROBBERIES { MAX_PENDING_ROBBERIES } else { store.pending_robberies.len() }
+    b.push_u32_le(pn.to_u32())
+    for i in 0u64..pn {
+        w_uuid(mut b, store.pending_robberies[i].owner_uuid)
+        w_str(mut b, store.pending_robberies[i].robber_name, MAX_NAME_BYTES)
+    }
+
+    let prn: u64 = if store.priorities.len() > 2048u64 { 2048u64 } else { store.priorities.len() }
+    b.push_u32_le(prn.to_u32())
+    for i in 0u64..prn {
+        w_uuid(mut b, store.priorities[i].uuid)
+        b.push_byte(priority_to_u8(store.priorities[i].claim))
+        b.push_byte(priority_to_u8(store.priorities[i].rob))
+    }
+
+    append_blake3(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and verifies a BLAKE3-256-checksummed `DeathInfoStore` blob (fails closed on any corruption).
+pub fn decode_store(raw: [u8]) -> Option<DeathInfoStore> {
+    if raw.len() < 17u64 + SAVE_HASH_BYTES || raw.len() > SAVE_MAIN_MAX_BYTES {
+        return .None
+    }
+    let body_len: u64 = raw.len() - SAVE_HASH_BYTES
+    let body: [u8] = raw[0u64..body_len]
+    let expect: [u8; 32] = std.hash.blake3(body)
+    if !hash32_eq(expect, raw, body_len) {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(magic) = r_u32(body, mut pos) else { return .None }
+    let .Some(ver) = r_u16(body, mut pos) else { return .None }
+    let .Some(res) = r_u16(body, mut pos) else { return .None }
+    if magic != SAVE_MAIN_MAGIC || ver != SAVE_VERSION || res != 0u16 {
+        return .None
+    }
+    let .Some(next_seq) = r_u64(body, mut pos) else { return .None }
+    let .Some(lmb) = r_u8(body, mut pos) else { return .None }
+    if lmb > 1u8 { return .None }
+    let list_mode: ListMode = if lmb == 1u8 { .Whitelist } else { .Blacklist }
+
+    let .Some(gn32) = r_u32(body, mut pos) else { return .None }
+    let gn: u64 = gn32.to_u64()
+    if gn > HARD_MAX_TOTAL_GRAVES { return .None }
+    let graves: Vec<GraveRecord> = Vec.with_capacity<GraveRecord>(gn)
+    for _i in 0u64..gn {
+        let .Some(g) = r_grave(body, mut pos) else { return .None }
+        graves.push(move g)
+    }
+
+    let .Some(rn32) = r_u32(body, mut pos) else { return .None }
+    let rn: u64 = rn32.to_u64()
+    if rn > 2048u64 { return .None }
+    let respawns: Vec<RespawnData> = Vec.with_capacity<RespawnData>(rn)
+    for _i in 0u64..rn {
+        let .Some(ou) = r_uuid(body, mut pos) else { return .None }
+        let .Some(on) = r_str(body, mut pos, MAX_NAME_BYTES) else { return .None }
+        let .Some(sinv) = r_inv(body, mut pos) else { return .None }
+        let .Some(sxp) = r_i32(body, mut pos) else { return .None }
+        let .Some(rhp) = r_i32(body, mut pos) else { return .None }
+        let .Some(rhu) = r_i32(body, mut pos) else { return .None }
+        let .Some(rsa) = r_f32(body, mut pos) else { return .None }
+        let .Some(en16) = r_u16(body, mut pos) else { return .None }
+        if sxp < 0i32 || en16 > 32u16 { return .None }
+        let effs: Vec<RespawnEffect> = Vec.with_capacity<RespawnEffect>(en16.to_u64())
+        for _j in 0u64..en16.to_u64() {
+            let .Some(enm) = r_str(body, mut pos, MAX_ID_BYTES) else { return .None }
+            let .Some(el) = r_i32(body, mut pos) else { return .None }
+            let .Some(et) = r_i32(body, mut pos) else { return .None }
+            let .Some(eb) = r_u8(body, mut pos) else { return .None }
+            if eb > 1u8 { return .None }
+            effs.push(RespawnEffect { effect_name: move enm, effect_level: el, effect_time: et, show_bubbles: eb == 1u8 })
+        }
+        let .Some(ggb) = r_u8(body, mut pos) else { return .None }
+        if ggb > 1u8 { return .None }
+        let .Some(gid) = r_uuid(body, mut pos) else { return .None }
+        respawns.push(RespawnData {
+            owner_uuid: ou
+            owner_name: move on
+            soulbound_inv: move sinv
+            soulbound_xp: sxp
+            reset_hp: rhp
+            reset_hunger: rhu
+            reset_saturation: rsa
+            effects: move effs
+            grave_generated: ggb == 1u8
+            grave_id: gid
+        })
+    }
+
+    let .Some(dn32) = r_u32(body, mut pos) else { return .None }
+    let dn: u64 = dn32.to_u64()
+    if dn > HARD_MAX_DECO_GRAVES { return .None }
+    let decos: Vec<DecoGrave> = Vec.with_capacity<DecoGrave>(dn)
+    for _i in 0u64..dn {
+        let .Some(dim) = r_i32(body, mut pos) else { return .None }
+        let .Some(c) = r_coord(body, mut pos) else { return .None }
+        let .Some(fb) = r_u8(body, mut pos) else { return .None }
+        let .Some(fc) = facing_from_u8(fb) else { return .None }
+        let .Some(tx) = r_str(body, mut pos, MAX_TEXT_BYTES) else { return .None }
+        let .Some(su) = r_uuid(body, mut pos) else { return .None }
+        let .Some(sn) = r_str(body, mut pos, MAX_NAME_BYTES) else { return .None }
+        decos.push(DecoGrave { dim, pos: c, facing: fc, text: move tx, skull_uuid: su, skull_name: move sn })
+    }
+
+    let .Some(ln32) = r_u32(body, mut pos) else { return .None }
+    let ln: u64 = ln32.to_u64()
+    if ln > MAX_LIST_PLAYERS { return .None }
+    let affected: Vec<PlayerEntry> = Vec.with_capacity<PlayerEntry>(ln)
+    for _i in 0u64..ln {
+        let .Some(u) = r_uuid(body, mut pos) else { return .None }
+        let .Some(nm) = r_str(body, mut pos, MAX_NAME_BYTES) else { return .None }
+        affected.push(PlayerEntry { uuid: u, name: move nm })
+    }
+
+    let .Some(pn32) = r_u32(body, mut pos) else { return .None }
+    let pn: u64 = pn32.to_u64()
+    if pn > MAX_PENDING_ROBBERIES { return .None }
+    let robs: Vec<PendingRobbery> = Vec.with_capacity<PendingRobbery>(pn)
+    for _i in 0u64..pn {
+        let .Some(u) = r_uuid(body, mut pos) else { return .None }
+        let .Some(nm) = r_str(body, mut pos, MAX_NAME_BYTES) else { return .None }
+        robs.push(PendingRobbery { owner_uuid: u, robber_name: move nm })
+    }
+
+    let .Some(prn32) = r_u32(body, mut pos) else { return .None }
+    let prn: u64 = prn32.to_u64()
+    if prn > 2048u64 { return .None }
+    let prios: Vec<PlayerPriority> = Vec.with_capacity<PlayerPriority>(prn)
+    for _i in 0u64..prn {
+        let .Some(u) = r_uuid(body, mut pos) else { return .None }
+        let .Some(cb) = r_u8(body, mut pos) else { return .None }
+        let .Some(rb) = r_u8(body, mut pos) else { return .None }
+        let .Some(cp) = priority_from_u8(cb) else { return .None }
+        let .Some(rp) = priority_from_u8(rb) else { return .None }
+        prios.push(PlayerPriority { uuid: u, claim: cp, rob: rp })
+    }
+
+    if pos != body.len() {
+        return .None
+    }
+    .Some(DeathInfoStore {
+        graves: move graves
+        respawns: move respawns
+        deco_graves: move decos
+        list_mode
+        affected_players: move affected
+        pending_robberies: move robs
+        priorities: move prios
+        next_seq: if next_seq == 0u64 { 1u64 } else { next_seq }
+    })
+}
+
+/// Encodes all Blood-range entries of `meta` into a BLAKE3-256-checksummed `.msav` blob.
+pub fn encode_meta_table(meta: component.ComponentInternTable) -> Vec<u8> {
+    let ids: Vec<u32> = meta.iter_ids_sorted()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + ids.len() * 64u64)
+    b.push_u32_le(SAVE_META_MAGIC)
+    b.push_u16_le(SAVE_VERSION)
+    b.push_u16_le(0u16)
+    let count: u32 = 0u32
+    for i in 0u64..ids.len() {
+        let id: u32 = ids[i]
+        if id >= component.BLOOD_META_ID_MIN && id <= component.BLOOD_META_ID_MAX {
+            if meta.lookup_by_id(id) is .Some(_) {
+                count += 1u32
+            }
+        }
+    }
+    b.push_u32_le(count)
+    for i in 0u64..ids.len() {
+        let id: u32 = ids[i]
+        if id >= component.BLOOD_META_ID_MIN && id <= component.BLOOD_META_ID_MAX {
+            if meta.lookup_by_id(id) is .Some(raw) {
+                b.push_u32_le(id)
+                b.push_u32_le(raw.len().to_u32())
+                b.push_bytes(raw)
+            }
+        }
+    }
+    append_blake3(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and verifies a BLAKE3-256-checksummed `ComponentInternTable` blob.
+pub fn decode_meta_table(raw: [u8]) -> Option<component.ComponentInternTable> {
+    if raw.len() < 12u64 + SAVE_HASH_BYTES || raw.len() > SAVE_META_MAX_BYTES {
+        return .None
+    }
+    let body_len: u64 = raw.len() - SAVE_HASH_BYTES
+    let body: [u8] = raw[0u64..body_len]
+    if !hash32_eq(std.hash.blake3(body), raw, body_len) {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(magic) = r_u32(body, mut pos) else { return .None }
+    let .Some(ver) = r_u16(body, mut pos) else { return .None }
+    let .Some(res) = r_u16(body, mut pos) else { return .None }
+    let .Some(cnt) = r_u32(body, mut pos) else { return .None }
+    if magic != SAVE_META_MAGIC || ver != SAVE_VERSION || res != 0u16 || cnt.to_u64() > component.DEFAULT_MAX_ENTRIES {
+        return .None
+    }
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+    for _i in 0u64..cnt.to_u64() {
+        let .Some(id) = r_u32(body, mut pos) else { return .None }
+        let .Some(len32) = r_u32(body, mut pos) else { return .None }
+        let len: u64 = len32.to_u64()
+        if id < component.BLOOD_META_ID_MIN || id > component.BLOOD_META_ID_MAX { return .None }
+        if len == 0u64 || len > component.MAX_PATCH_BYTES || pos + len > body.len() { return .None }
+        let sl: [u8] = body[pos..(pos + len)]
+        if !component.is_valid_canonical_patch(sl) { return .None }
+        if !tbl.insert_with_id(id, sl) { return .None }
+        pos += len
+    }
+    if pos != body.len() { return .None }
+    .Some(move tbl)
+}
+
+// ---------------------------------------------------------------------------
+// `NetC2s` codec
+// ---------------------------------------------------------------------------
+
+/// Encodes a `C2sPacket`.
+pub fn encode_c2s(pkt: C2sPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    b.push_byte(NET_VERSION)
+    match pkt {
+        .Restore { grave_id, filter } => {
+            b.push_byte(C2S_RESTORE)
+            w_uuid(mut b, grave_id)
+            b.push_byte(filter_to_u8(filter))
+        },
+        .Rob { grave_id, filter } => {
+            b.push_byte(C2S_ROB)
+            w_uuid(mut b, grave_id)
+            b.push_byte(filter_to_u8(filter))
+        },
+        .Delete { grave_id } => {
+            b.push_byte(C2S_DELETE)
+            w_uuid(mut b, grave_id)
+        },
+        .Lock { grave_id, locked } => {
+            b.push_byte(C2S_LOCK)
+            w_uuid(mut b, grave_id)
+            b.push_byte(if locked { 1u8 } else { 0u8 })
+        },
+        .RequestKey { grave_id } => {
+            b.push_byte(C2S_REQ_KEY)
+            w_uuid(mut b, grave_id)
+        },
+        .RequestCompass { grave_id } => {
+            b.push_byte(C2S_REQ_COMPASS)
+            w_uuid(mut b, grave_id)
+        },
+        .RequestOverview { grave_id } => {
+            b.push_byte(C2S_REQ_OVERVIEW)
+            w_uuid(mut b, grave_id)
+        },
+        .RequestSelection { owner_uuid } => {
+            b.push_byte(C2S_REQ_SELECTION)
+            w_uuid(mut b, owner_uuid)
+        },
+        .UpdateConfig { claim, rob } => {
+            b.push_byte(C2S_UPDATE_CONFIG)
+            b.push_byte(priority_to_u8(claim))
+            b.push_byte(priority_to_u8(rob))
+        },
+        .Teleport { grave_id } => {
+            b.push_byte(C2S_TELEPORT)
+            w_uuid(mut b, grave_id)
+        },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Strictly decodes a `C2sPacket` (rejects wrong version, unknown op, nil UUID, bad flags, or trailing bytes).
+pub fn decode_c2s(raw: [u8]) -> Option<C2sPacket> {
+    if raw.len() < 2u64 || raw.len() > NET_C2S_MAX_BYTES {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(ver) = r_u8(raw, mut pos) else { return .None }
+    let .Some(op) = r_u8(raw, mut pos) else { return .None }
+    if ver != NET_VERSION { return .None }
+    let pkt: C2sPacket = if op == C2S_RESTORE || op == C2S_ROB {
+        let .Some(gid) = r_uuid(raw, mut pos) else { return .None }
+        let .Some(fb) = r_u8(raw, mut pos) else { return .None }
+        let .Some(fl) = filter_from_u8(fb) else { return .None }
+        if uuid_is_zero(gid) { return .None }
+        if op == C2S_RESTORE { .Restore { grave_id: gid, filter: fl } } else { .Rob { grave_id: gid, filter: fl } }
+    } else if op == C2S_DELETE {
+        let .Some(gid) = r_uuid(raw, mut pos) else { return .None }
+        if uuid_is_zero(gid) { return .None }
+        .Delete { grave_id: gid }
+    } else if op == C2S_LOCK {
+        let .Some(gid) = r_uuid(raw, mut pos) else { return .None }
+        let .Some(lb) = r_u8(raw, mut pos) else { return .None }
+        if uuid_is_zero(gid) || lb > 1u8 { return .None }
+        .Lock { grave_id: gid, locked: lb == 1u8 }
+    } else if op == C2S_REQ_KEY {
+        let .Some(gid) = r_uuid(raw, mut pos) else { return .None }
+        if uuid_is_zero(gid) { return .None }
+        .RequestKey { grave_id: gid }
+    } else if op == C2S_REQ_COMPASS {
+        let .Some(gid) = r_uuid(raw, mut pos) else { return .None }
+        if uuid_is_zero(gid) { return .None }
+        .RequestCompass { grave_id: gid }
+    } else if op == C2S_REQ_OVERVIEW {
+        let .Some(gid) = r_uuid(raw, mut pos) else { return .None }
+        if uuid_is_zero(gid) { return .None }
+        .RequestOverview { grave_id: gid }
+    } else if op == C2S_REQ_SELECTION {
+        let .Some(ou) = r_uuid(raw, mut pos) else { return .None }
+        if uuid_is_zero(ou) { return .None }
+        .RequestSelection { owner_uuid: ou }
+    } else if op == C2S_UPDATE_CONFIG {
+        let .Some(cb) = r_u8(raw, mut pos) else { return .None }
+        let .Some(rb) = r_u8(raw, mut pos) else { return .None }
+        let .Some(cp) = priority_from_u8(cb) else { return .None }
+        let .Some(rp) = priority_from_u8(rb) else { return .None }
+        .UpdateConfig { claim: cp, rob: rp }
+    } else if op == C2S_TELEPORT {
+        let .Some(gid) = r_uuid(raw, mut pos) else { return .None }
+        if uuid_is_zero(gid) { return .None }
+        .Teleport { grave_id: gid }
+    } else {
+        return .None
+    }
+    if pos != raw.len() { return .None }
+    .Some(move pkt)
+}
+
+// ---------------------------------------------------------------------------
+// `NetS2c` codec
+// ---------------------------------------------------------------------------
+
+/// Encodes an `S2cPacket` (bounded to `NET_S2C_MAX_BYTES`).
+pub fn encode_s2c(pkt: S2cPacket) -> Option<Vec<u8>> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(NET_VERSION)
+    match pkt {
+        .Overview { grave, perms, metas } => {
+            b.push_byte(S2C_OVERVIEW)
+            let pf: u8 = (if perms.can_restore { 1u8 } else { 0u8 })
+                | (if perms.can_rob { 2u8 } else { 0u8 })
+                | (if perms.can_delete { 4u8 } else { 0u8 })
+                | (if perms.can_unlock { 8u8 } else { 0u8 })
+                | (if perms.obtainable_keys { 16u8 } else { 0u8 })
+                | (if perms.obtainable_compass { 32u8 } else { 0u8 })
+                | (if perms.can_teleport { 64u8 } else { 0u8 })
+            b.push_byte(pf)
+            w_grave(mut b, grave)
+            let keep_n: u64 = 0u64
+            let used: u64 = 0u64
+            for i in 0u64..metas.len() {
+                let sz: u64 = 8u64 + metas[i].bytes.len()
+                if keep_n < 128u64 && used + sz <= NET_OVERVIEW_META_BUDGET && b.len() + 2u64 + used + sz <= NET_S2C_MAX_BYTES {
+                    used += sz
+                    keep_n += 1u64
+                } else {
+                    break
+                }
+            }
+            b.push_u16_le(keep_n.to_u16())
+            for i in 0u64..keep_n {
+                b.push_u32_le(metas[i].meta_id)
+                b.push_u32_le(metas[i].bytes.len().to_u32())
+                b.push_bytes(metas[i].bytes.view_of())
+            }
+        },
+        .Selection { owner_uuid, owner_name, graves } => {
+            b.push_byte(S2C_SELECTION)
+            w_uuid(mut b, owner_uuid)
+            w_str(mut b, owner_name, MAX_NAME_BYTES)
+            let n: u64 = if graves.len() > 256u64 { 256u64 } else { graves.len() }
+            b.push_u16_le(n.to_u16())
+            for i in 0u64..n {
+                w_uuid(mut b, graves[i].id)
+                b.push_u32_le(graves[i].item_count)
+                w_coord(mut b, graves[i].pos)
+                w_i32(mut b, graves[i].xp_points)
+                w_str(mut b, graves[i].dim_name, 128u64)
+                w_str(mut b, graves[i].death_message, 192u64)
+                b.push_byte(status_to_u8(graves[i].status))
+                b.push_byte(if graves[i].locked { 1u8 } else { 0u8 })
+                w_time(mut b, graves[i].creation_time)
+            }
+        },
+        .Players { players } => {
+            b.push_byte(S2C_PLAYERS)
+            let n: u64 = if players.len() > 512u64 { 512u64 } else { players.len() }
+            b.push_u16_le(n.to_u16())
+            for i in 0u64..n {
+                w_uuid(mut b, players[i].uuid)
+                w_str(mut b, players[i].name, MAX_NAME_BYTES)
+                b.push_u32_le(players[i].grave_count)
+                b.push_u32_le(players[i].unclaimed_count)
+                b.push_u32_le(players[i].destroyed_count)
+            }
+        },
+        .SyncConfig { cfg } => {
+            b.push_byte(S2C_SYNC_CONFIG)
+            let fl: u8 = (if cfg.graves_breakable { 1u8 } else { 0u8 })
+                | (if cfg.glowing_graves { 2u8 } else { 0u8 })
+            b.push_byte(fl)
+            w_i32(mut b, cfg.max_glowing_distance)
+            w_f64(mut b, cfg.death_sight_distance)
+        },
+        .RenderFull { entries } => {
+            b.push_byte(S2C_RENDER_FULL)
+            let n: u64 = if entries.len() > 512u64 { 512u64 } else { entries.len() }
+            b.push_u16_le(n.to_u16())
+            for i in 0u64..n {
+                w_render_entry(mut b, entries[i])
+            }
+        },
+        .RenderUpsert { entry } => {
+            b.push_byte(S2C_RENDER_UPSERT)
+            w_render_entry(mut b, entry)
+        },
+        .RenderRemove { dim, pos } => {
+            b.push_byte(S2C_RENDER_REMOVE)
+            w_i32(mut b, dim)
+            w_coord(mut b, pos)
+        },
+    }
+    if b.len() > NET_S2C_MAX_BYTES {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+/// Strictly decodes an `S2cPacket`.
+pub fn decode_s2c(raw: [u8]) -> Option<S2cPacket> {
+    if raw.len() < 2u64 || raw.len() > NET_S2C_MAX_BYTES {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(ver) = r_u8(raw, mut pos) else { return .None }
+    let .Some(op) = r_u8(raw, mut pos) else { return .None }
+    if ver != NET_VERSION { return .None }
+    let pkt: S2cPacket = if op == S2C_OVERVIEW {
+        let .Some(pf) = r_u8(raw, mut pos) else { return .None }
+        if (pf & 0x80u8) != 0u8 { return .None }
+        let perms: OverviewPerms = OverviewPerms {
+            can_restore: (pf & 1u8) != 0u8
+            can_rob: (pf & 2u8) != 0u8
+            can_delete: (pf & 4u8) != 0u8
+            can_unlock: (pf & 8u8) != 0u8
+            obtainable_keys: (pf & 16u8) != 0u8
+            obtainable_compass: (pf & 32u8) != 0u8
+            can_teleport: (pf & 64u8) != 0u8
+        }
+        let .Some(g) = r_grave(raw, mut pos) else { return .None }
+        let .Some(mn16) = r_u16(raw, mut pos) else { return .None }
+        if mn16 > 128u16 { return .None }
+        let metas: Vec<ExportedMeta> = Vec.with_capacity<ExportedMeta>(mn16.to_u64())
+        for _i in 0u64..mn16.to_u64() {
+            let .Some(mid) = r_u32(raw, mut pos) else { return .None }
+            let .Some(ml32) = r_u32(raw, mut pos) else { return .None }
+            let ml: u64 = ml32.to_u64()
+            if ml == 0u64 || ml > NET_OVERVIEW_META_BUDGET || pos + ml > raw.len() { return .None }
+            let mv: Vec<u8> = Vec.with_capacity<u8>(ml)
+            for k in 0u64..ml { mv.push(raw[pos + k]) }
+            pos += ml
+            metas.push(ExportedMeta { meta_id: mid, bytes: move mv })
+        }
+        .Overview { grave: move g, perms, metas: move metas }
+    } else if op == S2C_SELECTION {
+        let .Some(ou) = r_uuid(raw, mut pos) else { return .None }
+        let .Some(on) = r_str(raw, mut pos, MAX_NAME_BYTES) else { return .None }
+        let .Some(n16) = r_u16(raw, mut pos) else { return .None }
+        if n16 > 256u16 { return .None }
+        let list: Vec<LightGraveData> = Vec.with_capacity<LightGraveData>(n16.to_u64())
+        for _i in 0u64..n16.to_u64() {
+            let .Some(id) = r_uuid(raw, mut pos) else { return .None }
+            let .Some(ic) = r_u32(raw, mut pos) else { return .None }
+            let .Some(c) = r_coord(raw, mut pos) else { return .None }
+            let .Some(xp) = r_i32(raw, mut pos) else { return .None }
+            let .Some(dn) = r_str(raw, mut pos, 128u64) else { return .None }
+            let .Some(dm) = r_str(raw, mut pos, 192u64) else { return .None }
+            let .Some(sb) = r_u8(raw, mut pos) else { return .None }
+            let .Some(st) = status_from_u8(sb) else { return .None }
+            let .Some(lb) = r_u8(raw, mut pos) else { return .None }
+            if lb > 1u8 || xp < 0i32 { return .None }
+            let .Some(tp) = r_time(raw, mut pos) else { return .None }
+            list.push(LightGraveData {
+                id, item_count: ic, pos: c, xp_points: xp, dim_name: move dn,
+                death_message: move dm, status: st, locked: lb == 1u8, creation_time: tp
+            })
+        }
+        .Selection { owner_uuid: ou, owner_name: move on, graves: move list }
+    } else if op == S2C_PLAYERS {
+        let .Some(n16) = r_u16(raw, mut pos) else { return .None }
+        if n16 > 512u16 { return .None }
+        let list: Vec<LightPlayerData> = Vec.with_capacity<LightPlayerData>(n16.to_u64())
+        for _i in 0u64..n16.to_u64() {
+            let .Some(u) = r_uuid(raw, mut pos) else { return .None }
+            let .Some(nm) = r_str(raw, mut pos, MAX_NAME_BYTES) else { return .None }
+            let .Some(gc) = r_u32(raw, mut pos) else { return .None }
+            let .Some(uc) = r_u32(raw, mut pos) else { return .None }
+            let .Some(dc) = r_u32(raw, mut pos) else { return .None }
+            list.push(LightPlayerData { uuid: u, name: move nm, grave_count: gc, unclaimed_count: uc, destroyed_count: dc })
+        }
+        .Players { players: move list }
+    } else if op == S2C_SYNC_CONFIG {
+        let .Some(fl) = r_u8(raw, mut pos) else { return .None }
+        if (fl & 0xFCu8) != 0u8 { return .None }
+        let .Some(md) = r_i32(raw, mut pos) else { return .None }
+        let .Some(ds) = r_f64(raw, mut pos) else { return .None }
+        if md < 0i32 || ds < 0.0f64 { return .None }
+        .SyncConfig {
+            cfg: SyncedServerCfg {
+                graves_breakable: (fl & 1u8) != 0u8
+                glowing_graves: (fl & 2u8) != 0u8
+                max_glowing_distance: md
+                death_sight_distance: ds
+            }
+        }
+    } else if op == S2C_RENDER_FULL {
+        let .Some(n16) = r_u16(raw, mut pos) else { return .None }
+        if n16 > 512u16 { return .None }
+        let list: Vec<GraveRenderEntry> = Vec.with_capacity<GraveRenderEntry>(n16.to_u64())
+        for _i in 0u64..n16.to_u64() {
+            let .Some(e) = r_render_entry(raw, mut pos) else { return .None }
+            list.push(move e)
+        }
+        .RenderFull { entries: move list }
+    } else if op == S2C_RENDER_UPSERT {
+        let .Some(e) = r_render_entry(raw, mut pos) else { return .None }
+        .RenderUpsert { entry: move e }
+    } else if op == S2C_RENDER_REMOVE {
+        let .Some(dim) = r_i32(raw, mut pos) else { return .None }
+        let .Some(c) = r_coord(raw, mut pos) else { return .None }
+        .RenderRemove { dim, pos: c }
+    } else {
+        return .None
+    }
+    if pos != raw.len() { return .None }
+    .Some(move pkt)
+}

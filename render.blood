@@ -1,0 +1,350 @@
+namespace yigd
+
+// In-world 3D `GraveBlockEntityRenderer` equivalent (called from `on_world_render_instanced`):
+//   1. Front-face 3D player name / decorative epitaph text via `Gpu.world_text_draw`
+//   2. Owner / attached `minecraft:player_head` skull on the grave mound via `Gpu.world_item_draw`
+//   3. Glowing through-wall 4-box silhouette outline via `Gpu.line_draw` (`BEAM_PIXEL_WIDTH | BEAM_NO_DEPTH`)
+//      gated by `useGlowingEffect`, `glowingDistance`, server-synced caps, and `yigd:death_sight`.
+//
+// Note: `adaptRenderer` (mimicking the block beneath the grave's ground slab) and
+// `OutlineBufferSource` post-process silhouette are tracked in `GAP-YIGD-09`.
+
+/// Maximum squared camera distance (blocks^2) for drawing grave text and skulls (`64 * 64`).
+pub const GRAVE_RENDER_MAX_DIST_SQ: f64 = 4096.0f64
+
+/// Maximum graves rendered with text/skull per frame.
+pub const GRAVE_RENDER_MAX_BATCH: u64 = 256u64
+
+/// Maximum glowing graves emitting wireframe segments per frame (`64 * 48 = 3072` segments).
+pub const GRAVE_GLOW_MAX_BATCH: u64 = 64u64
+
+/// Upstream `models/block/grave.json` `features.text.width` (`8.8 / 16` blocks).
+priv const TEXT_MAX_WIDTH_BLOCKS: f32 = 0.48f32
+
+/// Front-face text vertical center (`12.2 / 16`, cleanly above the 3 carved bars at `5..10`).
+priv const TEXT_HEIGHT_BLOCKS: f64 = 0.7625f64
+
+/// Front-face text depth in unrotated north-facing coordinates (`10.88 / 16`, just in front of `z = 11/16`).
+priv const TEXT_DEPTH_NORTH: f64 = 0.680f64
+
+/// Upper clamp on text scale so short 1-3 character names stay inside the `bust` height.
+priv const TEXT_MAX_SCALE: f32 = 0.015f32
+
+/// Lower clamp on text scale so very long names stay finite and non-zero.
+priv const TEXT_MIN_SCALE: f32 = 0.0025f32
+
+/// Reusable client-side render scratch buffers (avoids per-frame heap churn).
+pub struct RenderScratch {
+    /// Queued 3D `player_head` instances.
+    pub items: Vec<marrow.WorldItemInstance>
+    /// Queued 3D text commands and UTF-8 pool.
+    pub text: marrow.WorldTextBuilder
+    /// Queued glowing wireframe segments.
+    pub lines: Vec<marrow.BeamSegment>
+}
+
+/// Allocates pre-sized `RenderScratch` buffers.
+pub fn render_scratch_new() -> RenderScratch {
+    RenderScratch {
+        items: Vec.with_capacity<marrow.WorldItemInstance>(64u64)
+        text: marrow.WorldTextBuilder.new()
+        lines: Vec.with_capacity<marrow.BeamSegment>(512u64)
+    }
+}
+
+/// Estimates Minecraft `Mojangles` glyph-run width in font pixels (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn estimate_mc_text_width(s: str) -> f32 {
+    if s.is_empty() {
+        return 0.0f32
+    }
+    let w: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if (c & 0xC0u8) == 0x80u8 {
+            i += 1u64
+            continue
+        }
+        let gw: f32 = if c == 'i' || c == '!' || c == ':' || c == ';' || c == '.' || c == ',' || c == '\'' || c == '|' {
+            2.0f32
+        } else if c == 'l' || c == '`' {
+            3.0f32
+        } else if c == 'I' || c == 't' || c == '[' || c == ']' || c == ' ' || c == '"' || c == '(' || c == ')' || c == '*' {
+            4.0f32
+        } else if c == 'f' || c == 'k' || c == '<' || c == '>' || c == '{' || c == '}' {
+            5.0f32
+        } else if c == '@' || c == '~' {
+            7.0f32
+        } else if c >= 0x80u8 {
+            8.0f32
+        } else {
+            6.0f32
+        }
+        w += gw
+        i += 1u64
+    }
+    if w < 1.0f32 { 1.0f32 } else { w }
+}
+
+/// Computes the world-blocks-per-font-pixel scale fitting `text` inside `8.8 / 16` blocks.
+@budget(max_heap_allocs: 0)
+pub fn grave_text_scale(text: str) -> f32 {
+    let pw: f32 = estimate_mc_text_width(text)
+    if !(pw > 0.0f32) {
+        return TEXT_MAX_SCALE
+    }
+    let s: f32 = TEXT_MAX_WIDTH_BLOCKS / pw
+    if s > TEXT_MAX_SCALE { TEXT_MAX_SCALE }
+    else if s < TEXT_MIN_SCALE { TEXT_MIN_SCALE }
+    else { s }
+}
+
+/// Rotates a local `(lx, lz)` point in `[0, 1]` from `facing=north` to `facing`
+/// (matching Minecraft blockstate clockwise `y` rotation around `(0.5, 0.5)`).
+@budget(max_heap_allocs: 0)
+pub fn rotate_local_xz(lx: f64, lz: f64, facing: Facing) -> (f64, f64) {
+    match facing {
+        .North => (lx, lz),
+        .East => (1.0f64 - lz, lx),
+        .South => (1.0f64 - lx, 1.0f64 - lz),
+        .West => (lz, 1.0f64 - lx),
+    }
+}
+
+/// Returns a unit quaternion `[qx, qy, qz, qw]` rotating `+Z` to face `facing`'s outward normal.
+@budget(max_heap_allocs: 0)
+pub fn quat_face_outward(facing: Facing) -> [f32; 4] {
+    let s45: f32 = 0.70710678f32
+    match facing {
+        .South => [0.0f32, 0.0f32, 0.0f32, 1.0f32],  // 0 deg -> +Z
+        .East  => [0.0f32, s45, 0.0f32, s45],        // +90 deg -> +X
+        .North => [0.0f32, 1.0f32, 0.0f32, 0.0f32],  // 180 deg -> -Z
+        .West  => [0.0f32, -s45, 0.0f32, s45],       // -90 deg -> -X
+    }
+}
+
+/// Multiplies two quaternions `a * b` in `[x, y, z, w]` order (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let ax: f32 = a[0u64]
+    let ay: f32 = a[1u64]
+    let az: f32 = a[2u64]
+    let aw: f32 = a[3u64]
+    let bx: f32 = b[0u64]
+    let by: f32 = b[1u64]
+    let bz: f32 = b[2u64]
+    let bw: f32 = b[3u64]
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+/// Computes the 3D world-space anchor and quaternion for a grave's front-face inscription text.
+@budget(max_heap_allocs: 0)
+pub fn grave_text_pose(pos: BlockCoord, facing: Facing) -> ([f64; 3], [f32; 4]) {
+    let (rx, rz) = rotate_local_xz(0.5f64, TEXT_DEPTH_NORTH, facing)
+    ([pos.x.to_f64() + rx, pos.y.to_f64() + TEXT_HEIGHT_BLOCKS, pos.z.to_f64() + rz], quat_face_outward(facing))
+}
+
+/// Computes the 3D `WorldItemInstance` for a `minecraft:player_head` resting on the grave mound
+/// (matching upstream `features.skull`: `depth = 5/16`, `height = 2/16`, flat upward-facing tilt).
+@budget(max_heap_allocs: 0)
+pub fn grave_skull_instance(
+    player_head_hash: u64,
+    skull_meta_id: u32,
+    pos: BlockCoord,
+    facing: Facing,
+) -> marrow.WorldItemInstance {
+    let (rx, rz) = rotate_local_xz(0.5f64, 5.0f64 / 16.0f64, facing)
+    // In `ITEM_DISPLAY_FIXED`, a `player_head` faces `+Z` (or `-Z` rotated 180 by fixed display)
+    // and rests centered; tilt `-90` deg around X so the face looks straight up (`+Y`) with chin toward the front.
+    let s45: f32 = 0.70710678f32
+    let q_yaw: [f32; 4] = quat_face_outward(facing)
+    let q_tilt: [f32; 4] = [-s45, 0.0f32, 0.0f32, s45]
+    // In ITEM_DISPLAY_FIXED, player_head's face points -Z; flip 180 deg around Y first
+    // so the face points +Z, then tilt -90 deg around X so the face looks straight UP (+Y)
+    // with the forehead toward the headstone and chin toward the viewer.
+    let q_flip: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let q: [f32; 4] = quat_mul(q_yaw, quat_mul(q_tilt, q_flip))
+    marrow.WorldItemInstance {
+        item_hash: player_head_hash
+        meta_id: if skull_meta_id == META_ID_INVALID { 0u32 } else { skull_meta_id }
+        display_ctx: marrow.ITEM_DISPLAY_FIXED
+        space: marrow.WORLD_ITEM_SPACE_WORLD
+        block_light: 0u8
+        sky_light: 0u8
+        pos: [pos.x.to_f64() + rx, pos.y.to_f64() + (1.85f64 / 16.0f64), pos.z.to_f64() + rz]
+        quat: q
+        scale: [0.85f32, 0.85f32, 0.25f32]
+        flags: marrow.WORLD_ITEM_FLAG_AUTO_LIGHT
+        pad: 0u16
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn make_glow_seg(
+    x0: f32, y0: f32, z0: f32,
+    x1: f32, y1: f32, z1: f32,
+    rgba: u32,
+) -> marrow.BeamSegment {
+    marrow.BeamSegment {
+        rel_start: [x0, y0, z0]
+        width: 1.75f32
+        rel_end: [x1, y1, z1]
+        glow_or_dash: 0.0f32
+        rgba_start: rgba
+        rgba_end: rgba
+        uv_flags: [marrow.BEAM_PIXEL_WIDTH | marrow.BEAM_NO_DEPTH, 0u16, 0u16, 0u16]
+    }
+}
+
+priv fn push_box_edges(
+    mut out: Vec<marrow.BeamSegment>,
+    bx: f64, by: f64, bz: f64,
+    cam_x: f64, cam_y: f64, cam_z: f64,
+    facing: Facing,
+    px0: f64, py0: f64, pz0: f64,
+    px1: f64, py1: f64, pz1: f64,
+    rgba: u32,
+) {
+    let (ax, az) = rotate_local_xz(px0 / 16.0f64, pz0 / 16.0f64, facing)
+    let (cx, cz) = rotate_local_xz(px1 / 16.0f64, pz1 / 16.0f64, facing)
+    let lx0: f64 = if ax <= cx { ax } else { cx }
+    let lx1: f64 = if ax >= cx { ax } else { cx }
+    let lz0: f64 = if az <= cz { az } else { cz }
+    let lz1: f64 = if az >= cz { az } else { cz }
+    let x0: f32 = (bx + lx0 - cam_x).to_f32()
+    let x1: f32 = (bx + lx1 - cam_x).to_f32()
+    let y0: f32 = (by + py0 / 16.0f64 - cam_y).to_f32()
+    let y1: f32 = (by + py1 / 16.0f64 - cam_y).to_f32()
+    let z0: f32 = (bz + lz0 - cam_z).to_f32()
+    let z1: f32 = (bz + lz1 - cam_z).to_f32()
+    // Bottom 4
+    out.push(make_glow_seg(x0, y0, z0, x1, y0, z0, rgba))
+    out.push(make_glow_seg(x1, y0, z0, x1, y0, z1, rgba))
+    out.push(make_glow_seg(x1, y0, z1, x0, y0, z1, rgba))
+    out.push(make_glow_seg(x0, y0, z1, x0, y0, z0, rgba))
+    // Top 4
+    out.push(make_glow_seg(x0, y1, z0, x1, y1, z0, rgba))
+    out.push(make_glow_seg(x1, y1, z0, x1, y1, z1, rgba))
+    out.push(make_glow_seg(x1, y1, z1, x0, y1, z1, rgba))
+    out.push(make_glow_seg(x0, y1, z1, x0, y1, z0, rgba))
+    // Vertical 4
+    out.push(make_glow_seg(x0, y0, z0, x0, y1, z0, rgba))
+    out.push(make_glow_seg(x1, y0, z0, x1, y1, z0, rgba))
+    out.push(make_glow_seg(x1, y0, z1, x1, y1, z1, rgba))
+    out.push(make_glow_seg(x0, y0, z1, x0, y1, z1, rgba))
+}
+
+/// Emits 3D text, player skulls, and glowing outlines for all visible graves in `local_dim`.
+pub fn render_graves_3d(
+    mut scratch: RenderScratch,
+    entries: [GraveRenderEntry],
+    hashes: CachedHashes,
+    cfg: Config,
+    synced: SyncedServerCfg,
+    local_dim: i32,
+    local_uuid: Uuid128,
+    player_pos: marrow.Vec3d,
+    has_death_sight: bool,
+) needs { marrow.Gpu } {
+    if !cfg.rendering.use_custom_feature_renderer || entries.is_empty() {
+        return
+    }
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let cam_x: f64 = cam.x
+    let cam_y: f64 = cam.y
+    let cam_z: f64 = cam.z
+
+    scratch.items.clear()
+    scratch.text.clear()
+    scratch.lines.clear()
+
+    let glow_rgba: u32 = marrow.pack_rgba_le(0xFFFF_FFD0u32)
+    let text_flags: u16 = marrow.WORLD_TEXT_ALIGN_CENTER
+        | marrow.WORLD_TEXT_FLAG_VCENTER
+        | marrow.WORLD_TEXT_FLAG_POLYGON_OFFSET
+        | marrow.WORLD_TEXT_FLAG_AUTO_LIGHT
+        | marrow.WORLD_TEXT_FLAG_SHADOW
+
+    let drawn: u64 = 0u64
+    let glowed: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i].dim != local_dim {
+            continue
+        }
+        let pos: BlockCoord = entries[i].pos
+        let bx: f64 = pos.x.to_f64()
+        let by: f64 = pos.y.to_f64()
+        let bz: f64 = pos.z.to_f64()
+        let dx: f64 = (bx + 0.5f64) - cam_x
+        let dy: f64 = (by + 0.5f64) - cam_y
+        let dz: f64 = (bz + 0.5f64) - cam_z
+        let d2: f64 = dx * dx + dy * dy + dz * dz
+
+        if d2 <= GRAVE_RENDER_MAX_DIST_SQ && drawn < GRAVE_RENDER_MAX_BATCH {
+            drawn += 1u64
+            if cfg.rendering.use_text_renderer && !entries[i].text.is_empty() {
+                let (tpos, tquat) = grave_text_pose(pos, entries[i].facing)
+                let sc: f32 = grave_text_scale(entries[i].text)
+                let _: bool = scratch.text.push(
+                    entries[i].text,
+                    tpos,
+                    tquat,
+                    sc,
+                    0xFFFF_FFFFu32,
+                    text_flags,
+                    0u8,
+                    0u8,
+                )
+            }
+            if cfg.rendering.use_skull_renderer && entries[i].has_skull {
+                scratch.items.push(grave_skull_instance(
+                    hashes.player_head,
+                    entries[i].client_skull_meta,
+                    pos,
+                    entries[i].facing,
+                ))
+            }
+        }
+
+        if glowed < GRAVE_GLOW_MAX_BATCH
+            && should_render_grave_glow(
+                entries[i],
+                local_uuid,
+                player_pos.x,
+                player_pos.y,
+                player_pos.z,
+                cfg.rendering.use_glowing_effect,
+                cfg.rendering.glowing_distance,
+                synced.glowing_graves,
+                synced.max_glowing_distance,
+                has_death_sight,
+                cfg.extra.death_sight,
+                synced.death_sight_distance,
+            )
+        {
+            glowed += 1u64
+            let fc: Facing = entries[i].facing
+            // Trace the 4 exact gravestone cuboids (ground, base, bust, top).
+            push_box_edges(mut scratch.lines, bx, by, bz, cam_x, cam_y, cam_z, fc, 0.0f64, 0.0f64, 0.0f64, 16.0f64, 1.0f64, 16.0f64, glow_rgba)
+            push_box_edges(mut scratch.lines, bx, by, bz, cam_x, cam_y, cam_z, fc, 2.0f64, 1.0f64, 10.0f64, 14.0f64, 3.0f64, 15.0f64, glow_rgba)
+            push_box_edges(mut scratch.lines, bx, by, bz, cam_x, cam_y, cam_z, fc, 3.0f64, 3.0f64, 11.0f64, 13.0f64, 15.0f64, 14.0f64, glow_rgba)
+            push_box_edges(mut scratch.lines, bx, by, bz, cam_x, cam_y, cam_z, fc, 4.0f64, 15.0f64, 11.0f64, 12.0f64, 16.0f64, 14.0f64, glow_rgba)
+        }
+    }
+
+    if !scratch.items.is_empty() {
+        let _: u32 = marrow.Gpu.world_item_draw(scratch.items.view_of())
+    }
+    if !scratch.text.cmds.is_empty() {
+        let _: u32 = marrow.Gpu.world_text_draw(scratch.text.cmds.view_of(), scratch.text.pool.view_of())
+    }
+    if !scratch.lines.is_empty() {
+        marrow.Gpu.line_draw(scratch.lines.view_of(), false)
+    }
+}

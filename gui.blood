@@ -1,0 +1,1231 @@
+namespace yigd
+
+// Native Minecraft-style `kit_vanilla` screens for `yigd`:
+//   - `GraveOverviewScreen` (`SCREEN_OVERVIEW = 0x5947`)
+//   - `GraveSelectionScreen` (`SCREEN_SELECTION = 0x5948`)
+//   - `PlayerSelectionScreen` (`SCREEN_PLAYERS = 0x5949`)
+//   - `ConfigScreen` (`SCREEN_CONFIG = 0x594A`)
+//
+// Follows `DESIGN_BIBLE.md`: integer pixel grid, `0px` radius, stepped 9-slice
+// classic `#C6C6C6` stone bevels (`VanillaTheme.light()`), single recessed inset
+// list wells, chunky pixel scrollbars, crisp flat dark ink on light stone,
+// JEI exclusion rects (`Ui.r#region(..., true)`), two-step `Escape`, `Backspace`
+// back-navigation, and session-only state (never persisted, zero ghost screens).
+
+/// Which `yigd` screen is currently active on the client.
+@derive(Copy, Eq)
+pub enum ActiveScreen {
+    /// No `yigd` screen open.
+    None
+    /// `GraveOverviewScreen`.
+    Overview
+    /// `GraveSelectionScreen`.
+    Selection
+    /// `PlayerSelectionScreen`.
+    Players
+    /// `ConfigScreen`.
+    Config
+}
+
+/// Maps `ActiveScreen` to its `MarrowScreen` `u16` ID (`0` when `.None`).
+@budget(max_heap_allocs: 0)
+pub fn screen_id_for(s: ActiveScreen) -> u16 {
+    match s {
+        .None => 0u16,
+        .Overview => SCREEN_OVERVIEW,
+        .Selection => SCREEN_SELECTION,
+        .Players => SCREEN_PLAYERS,
+        .Config => SCREEN_CONFIG,
+    }
+}
+
+/// Returns `true` when `sid` is one of `yigd`'s four `MarrowScreen` IDs.
+@budget(max_heap_allocs: 0)
+pub fn is_yigd_screen_id(sid: u32) -> bool {
+    sid == SCREEN_OVERVIEW.to_u32()
+        || sid == SCREEN_SELECTION.to_u32()
+        || sid == SCREEN_PLAYERS.to_u32()
+        || sid == SCREEN_CONFIG.to_u32()
+}
+
+/// Mapping from server `meta_id` to client-interned `meta_id` for `GraveOverviewScreen`.
+@derive(Copy, Eq)
+pub struct ClientMetaMap {
+    /// Server-side `meta_id`.
+    pub server_id: u32
+    /// Client-side `meta_id` returned by `Ui.component_intern_client`.
+    pub client_id: u32
+}
+
+/// Session-only client UI state (cleared on `on_world_load` and `on_shutdown`).
+pub struct ClientUiState {
+    /// Currently active screen.
+    pub active: ActiveScreen
+    /// Previous screen for `Backspace` / `Back` button.
+    pub prev: ActiveScreen
+    /// Whether the host has confirmed our `MarrowScreen` open since the last open request.
+    pub seen_open: bool
+    /// Remaining ticks waiting for host `MarrowScreen` open ack.
+    pub open_ack_ticks: u8
+    /// Active `GraveOverviewScreen` record.
+    pub overview_grave: Option<GraveRecord>
+    /// Active `GraveOverviewScreen` permission flags.
+    pub overview_perms: OverviewPerms
+    /// Active `GraveOverviewScreen` drop-rule filter toggles.
+    pub overview_filter: DropRuleFilter
+    /// Server -> client `meta_id` mappings for `overview_grave`.
+    pub overview_meta_map: Vec<ClientMetaMap>
+    /// Active `GraveSelectionScreen` owner UUID.
+    pub sel_owner_uuid: Uuid128
+    /// Active `GraveSelectionScreen` owner name.
+    pub sel_owner_name: str
+    /// Active `GraveSelectionScreen` grave list (newest first).
+    pub sel_graves: Vec<LightGraveData>
+    /// Show `CLAIMED` graves.
+    pub sel_show_claimed: bool
+    /// Show `UNCLAIMED` graves.
+    pub sel_show_unclaimed: bool
+    /// Show `DESTROYED` graves.
+    pub sel_show_destroyed: bool
+    /// Tint rows by `GraveStatus`.
+    pub sel_show_status: bool
+    /// Search query in `GraveSelectionScreen`.
+    pub sel_search: str
+    /// Whether `sel_search` holds keyboard focus (for two-step `Escape`).
+    pub sel_search_focused: bool
+    /// Active `PlayerSelectionScreen` list.
+    pub players: Vec<LightPlayerData>
+    /// Search query in `PlayerSelectionScreen`.
+    pub players_search: str
+    /// Whether `players_search` holds keyboard focus.
+    pub players_search_focused: bool
+    /// `PlayerSelectionScreen` filter mode (`0=all, 1=claimed, 2=unclaimed, 3=destroyed`).
+    pub players_filter: u8
+    /// Active `ConfigScreen` tab (`0..=5`).
+    pub cfg_tab: u32
+    /// Editable `ConfigScreen` draft.
+    pub cfg_draft: Config
+    /// Pending tooltip title (drawn last on top layer).
+    pub tip_title: str
+    /// Pending tooltip body lines.
+    pub tip_lines: Vec<str>
+}
+
+/// Actions returned from rendering one `on_hud_2d` frame for `hooks.blood` to execute.
+pub struct UiFrameActions {
+    /// Outbound `C2sPacket`s triggered by button/row clicks.
+    pub packets: Vec<C2sPacket>
+    /// Close the current `MarrowScreen`.
+    pub close_screen: bool
+    /// Switch to a different `ActiveScreen` locally (e.g. `Back` or `Config`).
+    pub switch_to: Option<ActiveScreen>
+    /// Persist `ui.cfg_draft` into `config/yigd.bcfg` and apply live.
+    pub save_config: bool
+}
+
+/// Returns empty `OverviewPerms`.
+@budget(max_heap_allocs: 0)
+pub fn overview_perms_none() -> OverviewPerms {
+    OverviewPerms {
+        can_restore: false
+        can_rob: false
+        can_delete: false
+        can_unlock: false
+        obtainable_keys: false
+        obtainable_compass: false
+        can_teleport: false
+    }
+}
+
+/// Creates a fresh, closed `ClientUiState`.
+pub fn client_ui_new(cfg: Config) -> ClientUiState {
+    ClientUiState {
+        active: .None
+        prev: .None
+        seen_open: false
+        open_ack_ticks: 0u8
+        overview_grave: .None
+        overview_perms: overview_perms_none()
+        overview_filter: filter_grave_only()
+        overview_meta_map: Vec.new<ClientMetaMap>()
+        sel_owner_uuid: uuid_zero()
+        sel_owner_name: ""
+        sel_graves: Vec.new<LightGraveData>()
+        sel_show_claimed: false
+        sel_show_unclaimed: true
+        sel_show_destroyed: false
+        sel_show_status: false
+        sel_search: ""
+        sel_search_focused: false
+        players: Vec.new<LightPlayerData>()
+        players_search: ""
+        players_search_focused: false
+        players_filter: 0u8
+        cfg_tab: 0u32
+        cfg_draft: config_clone(cfg)
+        tip_title: ""
+        tip_lines: Vec.new<str>()
+    }
+}
+
+/// Returns `true` when any text field inside the active `yigd` screen is focused.
+@budget(max_heap_allocs: 0)
+pub fn ui_has_focused_text(ui: ClientUiState) -> bool {
+    (ui.active == .Selection && ui.sel_search_focused)
+        || (ui.active == .Players && ui.players_search_focused)
+}
+
+/// Resolves a localized string from `marrow.Assets.localize`, returning `fallback` if absent.
+pub fn tr(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let h: u64 = std.hash.xxh64(key, 0u64)
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u32 = marrow.Assets.localize(h, mut buf)
+    if n == 0u32 || n.to_u64() > 256u64 {
+        return fallback.clone()
+    }
+    let s: str = std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? ""
+    if s.is_empty() || s == key { fallback.clone() } else { s }
+}
+
+/// Formats a localized dimension display name (`text.yigd.dimension.name.<id>`).
+pub fn tr_dim(dim_name: str) -> str needs { marrow.Assets } {
+    let key: str = "text.yigd.dimension.name.$dim_name"
+    let fb: str = if dim_name == "minecraft:overworld" {
+        "The Overworld"
+    } else if dim_name == "minecraft:the_nether" {
+        "The Nether"
+    } else if dim_name == "minecraft:the_end" {
+        "The End"
+    } else {
+        dim_name.clone()
+    }
+    tr(key, fb)
+}
+
+/// Replaces the first occurrence of `pat` in `s` with `rep`.
+pub fn replace_first(s: str, pat: str, rep: str) -> str {
+    if (try s.find(pat)) is .Ok(idx) {
+        let out: str = s[0u64..idx].clone()
+        out.push(rep)
+        out.push(s[(idx + pat.len())..s.len()])
+        out
+    } else {
+        s.clone()
+    }
+}
+
+priv const SPR_UNCLAIMED: str = "assets/yigd/textures/gui/unclaimed_grave.png"
+priv const SPR_UNCLAIMED_X: str = "assets/yigd/textures/gui/unclaimed_grave_cross.png"
+priv const SPR_CLAIMED: str = "assets/yigd/textures/gui/claimed_grave.png"
+priv const SPR_CLAIMED_X: str = "assets/yigd/textures/gui/claimed_grave_cross.png"
+priv const SPR_DESTROYED: str = "assets/yigd/textures/gui/destroyed_grave.png"
+priv const SPR_DESTROYED_X: str = "assets/yigd/textures/gui/destroyed_grave_cross.png"
+priv const SPR_DROP: str = "assets/yigd/textures/gui/drop_icon.png"
+priv const SPR_DROP_X: str = "assets/yigd/textures/gui/drop_icon_cross.png"
+priv const SPR_TRASH: str = "assets/yigd/textures/gui/trashcan_icon.png"
+priv const SPR_TRASH_X: str = "assets/yigd/textures/gui/trashcan_icon_cross.png"
+priv const SPR_SHOW_STATUS: str = "assets/yigd/textures/gui/show_status.png"
+priv const SPR_HIDE_STATUS: str = "assets/yigd/textures/gui/hide_status.png"
+priv const SPR_LOCKED: str = "assets/yigd/textures/gui/locked_btn.png"
+priv const SPR_UNLOCKED: str = "assets/yigd/textures/gui/unlocked_btn.png"
+priv const SPR_RESTORE: str = "assets/yigd/textures/gui/restore_btn.png"
+priv const SPR_EXP_ORB: str = "assets/yigd/textures/gui/exp_orb.png"
+priv const SPR_CROSS: str = "assets/yigd/textures/gui/cross_overlay.png"
+
+priv const COL_BACKDROP: u32 = 0x0000_0088u32
+priv const COL_INK_DARK: u32 = 0x3F3F_3FFFu32
+priv const COL_INK_MUTED: u32 = 0x5555_55FFu32
+priv const COL_INK_LIGHT: u32 = 0xF0F0_F0FFu32
+priv const COL_INK_SUB: u32 = 0xC8C8_C8FFu32
+priv const COL_XP_GREEN: u32 = 0x80FF_20FFu32
+priv const COL_BLACK: u32 = 0x0000_00FFu32
+priv const COL_WHITE: u32 = 0xFFFF_FFFFu32
+priv const COL_ROW_ALT: u32 = 0x0000_0018u32
+priv const COL_ROW_HOVER: u32 = 0xFFFF_FF38u32
+priv const COL_WELL_DARK: u32 = 0x1E1E_22FFu32
+priv const COL_WELL_BORDER_TL: u32 = 0x3737_37FFu32
+priv const COL_WELL_BORDER_BR: u32 = 0xFFFF_FFFFu32
+
+@budget(max_heap_allocs: 0)
+priv fn snap(v: f32) -> f32 {
+    std.f32.floor(v + 0.001f32)
+}
+
+priv fn fill_rect(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(r, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: rgba
+        rgba1: rgba
+        radius_px: 0u8
+        border_half_px: 0u8
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: 0u8
+    })
+}
+
+priv fn draw_inset_well(r: marrow.Rect, bg: u32) -> marrow.Rect needs { marrow.Ui } {
+    fill_rect(marrow.rect(r.x, r.y, r.w, 1.0f32), COL_WELL_BORDER_TL)
+    fill_rect(marrow.rect(r.x, r.y, 1.0f32, r.h), COL_WELL_BORDER_TL)
+    fill_rect(marrow.rect(r.x, r.y + r.h - 1.0f32, r.w, 1.0f32), COL_WELL_BORDER_BR)
+    fill_rect(marrow.rect(r.x + r.w - 1.0f32, r.y, 1.0f32, r.h), COL_WELL_BORDER_BR)
+    let inner: marrow.Rect = marrow.rect(r.x + 1.0f32, r.y + 1.0f32, r.w - 2.0f32, r.h - 2.0f32)
+    fill_rect(inner, bg)
+    inner
+}
+
+priv fn draw_sprite_16(path: str, dst: marrow.Rect) -> bool needs { marrow.Ui } {
+    let key: u64 = std.hash.xxh64(path, 0u64)
+    marrow.Ui.sprite(key, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32), dst, COL_WHITE)
+}
+
+priv fn set_tip(mut ui: ClientUiState, title: str) {
+    ui.tip_title = title.clone()
+    ui.tip_lines.clear()
+}
+
+priv fn fit_text(s: str, max_w: f32) -> str needs { marrow.Ui } {
+    if marrow.Ui.measure_text(s, 0u8, 1.0f32, 0u8) <= max_w {
+        return s.clone()
+    }
+    let ell_w: f32 = marrow.Ui.measure_text("...", 0u8, 1.0f32, 0u8)
+    let target: f32 = if max_w > ell_w + 4.0f32 { max_w - ell_w } else { 4.0f32 }
+    let end: u64 = s.len()
+    while end > 0u64 {
+        end = s.floor_char_boundary(end - 1u64)
+        let sub: str = s[0u64..end].clone()
+        if marrow.Ui.measure_text(sub, 0u8, 1.0f32, 0u8) <= target {
+            let out: str = sub
+            out.push("...")
+            return out
+        }
+    }
+    "..."
+}
+
+priv fn sprite_button(
+    th: kit_vanilla.VanillaTheme,
+    mut ui: ClientUiState,
+    id: str,
+    r: marrow.Rect,
+    sprite_path: str,
+    tooltip: str,
+    enabled: bool,
+) -> bool needs { marrow.Ui } {
+    let clicked: bool = kit_vanilla.mc_button_sdk(th, id, "", enabled, r)
+    let ir: marrow.Rect = marrow.rect(r.x + 2.0f32, r.y + 2.0f32, r.w - 4.0f32, r.h - 4.0f32)
+    let _: bool = draw_sprite_16(sprite_path, ir)
+    if marrow.Ui.hit_test(r) {
+        set_tip(mut ui, tooltip)
+    }
+    clicked
+}
+
+priv fn item_button(
+    th: kit_vanilla.VanillaTheme,
+    mut ui: ClientUiState,
+    id: str,
+    r: marrow.Rect,
+    item_id: str,
+    item_hash: u64,
+    glint: bool,
+    crossed: bool,
+    tooltip: str,
+    enabled: bool,
+) -> bool needs { marrow.Ui } {
+    let clicked: bool = kit_vanilla.mc_button_sdk(th, id, "", enabled, r)
+    let ir: marrow.Rect = marrow.rect(r.x + 2.0f32, r.y + 2.0f32, 16.0f32, 16.0f32)
+    let iv: marrow.ItemView = icon_item_view(item_id, item_hash, 0u32, glint)
+    marrow.Ui.item("${id}_ico", iv, ir)
+    if crossed {
+        let _: bool = draw_sprite_16(SPR_CROSS, ir)
+    }
+    if marrow.Ui.hit_test(r) {
+        set_tip(mut ui, tooltip)
+    }
+    clicked
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lookup_client_meta(map: [ClientMetaMap], server_id: u32) -> u32 {
+    if server_id == 0u32 || server_id == META_ID_INVALID {
+        return 0u32
+    }
+    for i in 0u64..map.len() {
+        if map[i].server_id == server_id {
+            return map[i].client_id
+        }
+    }
+    server_id
+}
+
+priv fn read_item_text_str(item_hash: u64, meta_id: u32, kind: u8, index: u32) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u32 = marrow.WorldRead.item_text_for(item_hash, meta_id, kind, index, mut buf)
+    if n == 0u32 { return "" }
+    let len: u64 = if n.to_u64() > 256u64 { 256u64 } else { n.to_u64() }
+    std.text.from_utf8_slice(buf[0u64..len]) ?? ""
+}
+
+priv fn draw_overview_slot(
+    th: kit_vanilla.VanillaTheme,
+    mut ui: ClientUiState,
+    id: str,
+    gi: GraveItem,
+    r: marrow.Rect,
+    show_rule_tag: bool,
+) needs { marrow.Ui, marrow.WorldRead } {
+    let cmid: u32 = lookup_client_meta(ui.overview_meta_map.view_of(), gi.stack.meta_id)
+    let iv: marrow.ItemView = stored_to_item_view(gi.stack, cmid)
+    let flags: u8 = marrow.SLOT_FLAG_READ_ONLY | marrow.SLOT_FLAG_IGNORED
+    let _: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, id, iv, flags, r)
+    if !stored_is_empty(gi.stack) && show_rule_tag && gi.drop_rule != .PutInGrave {
+        let tint: u32 = match gi.drop_rule {
+            .Keep => 0x55FF_FF30u32,
+            .Destroy => 0xFF33_3338u32,
+            .Drop => 0xFFAA_0030u32,
+            .PutInGrave => 0u32,
+        }
+        if tint != 0u32 {
+            kit_vanilla.mc_slot_overlay_sdk(r, tint)
+        }
+    }
+    if !stored_is_empty(gi.stack) && marrow.Ui.hit_test(r) {
+        let disp: str = read_item_text_str(gi.stack.item_hash, cmid, marrow.ITEM_TEXT_DISPLAY_NAME, 0u32)
+        let title: str = if !disp.is_empty() {
+            disp
+        } else {
+            let cn: str = read_item_text_str(gi.stack.item_hash, cmid, marrow.ITEM_TEXT_CUSTOM_NAME, 0u32)
+            if !cn.is_empty() { cn } else { "Item" }
+        }
+        ui.tip_title = move title
+        ui.tip_lines.clear()
+        if gi.stack.count > 1u32 {
+            let c: u32 = gi.stack.count
+            ui.tip_lines.push("Count: $c")
+        }
+        if gi.stack.max_damage > 0u32 && gi.stack.damage > 0u32 {
+            let rem: u32 = if gi.stack.damage >= gi.stack.max_damage { 0u32 } else { gi.stack.max_damage - gi.stack.damage }
+            let mx: u32 = gi.stack.max_damage
+            ui.tip_lines.push("Durability: $rem / $mx")
+        }
+        if (gi.stack.flags & SF_SOULBOUND) != 0u16 {
+            ui.tip_lines.push("Soulbound")
+        }
+        if (gi.stack.flags & SF_VANISHING) != 0u16 {
+            ui.tip_lines.push("Curse of Vanishing")
+        }
+        if (gi.stack.flags & SF_BINDING) != 0u16 {
+            ui.tip_lines.push("Curse of Binding")
+        }
+        if (gi.stack.flags & SF_CONTAINER) != 0u16 {
+            ui.tip_lines.push("Contains items")
+        }
+        if marrow.WorldRead.item_details_for(gi.stack.item_hash, cmid) is .Some(det) {
+            let lc: u32 = if det.lore_lines > 4u32 { 4u32 } else { det.lore_lines }
+            let li: u32 = 0u32
+            while li < lc {
+                let ln: str = read_item_text_str(gi.stack.item_hash, cmid, marrow.ITEM_TEXT_LORE, li)
+                if !ln.is_empty() { ui.tip_lines.push(move ln) }
+                li += 1u32
+            }
+            if det.enchant_count > 0u32 {
+                let ec: u32 = det.enchant_count
+                ui.tip_lines.push("Enchantments: $ec")
+            }
+        }
+        if gi.drop_rule != .PutInGrave {
+            let rn: str = drop_rule_name(gi.drop_rule)
+            ui.tip_lines.push("Rule: $rn")
+        }
+    }
+}
+
+priv fn draw_overview_screen(
+    th: kit_vanilla.VanillaTheme,
+    mut ui: ClientUiState,
+    hashes: CachedHashes,
+    vw: f32,
+    vh: f32,
+    mut act: UiFrameActions,
+) needs { marrow.Ui, marrow.Assets, marrow.WorldRead } {
+    let .Some(g_ref) = ui.overview_grave else { return }
+    let g: GraveRecord = grave_record_clone(g_ref)
+    let perms: OverviewPerms = ui.overview_perms
+    let flt: DropRuleFilter = ui.overview_filter
+    let multi_rule: bool = flt.deleted || flt.kept || flt.dropped
+
+    let vis: InventoryData = inventory_filtered(g.inventory, flt)
+    let base_sz: u64 = vis.main_size.to_u64() + vis.armor_size.to_u64() + vis.offhand_size.to_u64()
+    let extras: Vec<GraveItem> = Vec.new<GraveItem>()
+    for i in base_sz..vis.items.len() {
+        if !stored_is_empty(vis.items[i].stack) {
+            extras.push(vis.items[i])
+        }
+    }
+    for i in 0u64..vis.compat.len() {
+        if !stored_is_empty(vis.compat[i].item.stack) {
+            extras.push(vis.compat[i].item)
+        }
+    }
+
+    let inv_w: f32 = 176.0f32
+    let inv_h: f32 = 172.0f32
+    let slots_high: u64 = 8u64
+    let extra_cols: u64 = if extras.is_empty() { 0u64 } else { (extras.len() + slots_high - 1u64) / slots_high }
+    let extra_w: f32 = if extra_cols == 0u64 { 0.0f32 } else { 12.0f32 + extra_cols.to_f32() * 18.0f32 }
+    let extra_gap: f32 = if extra_cols == 0u64 { 0.0f32 } else { 2.0f32 }
+
+    let action_cnt: u32 = (if perms.can_restore { 1u32 } else { 0u32 })
+        + (if perms.can_rob { 1u32 } else { 0u32 })
+        + (if perms.can_unlock { 1u32 } else { 0u32 })
+        + (if perms.can_delete { 1u32 } else { 0u32 })
+        + (if perms.can_teleport { 1u32 } else { 0u32 })
+        + (if perms.obtainable_keys { 1u32 } else { 0u32 })
+        + (if perms.obtainable_compass { 1u32 } else { 0u32 })
+    let has_act_col: bool = action_cnt > 0u32
+    let btn_w: f32 = if has_act_col { 54.0f32 } else { 32.0f32 }
+    let max_rows: u32 = if action_cnt > 4u32 { action_cnt } else { 4u32 }
+    let btn_h: f32 = 10.0f32 + max_rows.to_f32() * 22.0f32
+
+    let total_w: f32 = extra_w + extra_gap + inv_w + 2.0f32 + btn_w
+    let root_x: f32 = snap((vw - total_w) * 0.5f32)
+    let inv_x: f32 = root_x + extra_w + extra_gap
+    let inv_y: f32 = snap((vh - inv_h) * 0.5f32)
+
+    // Optional left extra-items panel (player head, itemLoss splits, accessories compat).
+    if extra_cols > 0u64 {
+        let er: marrow.Rect = marrow.rect(root_x, inv_y, extra_w, 12.0f32 + slots_high.to_f32() * 18.0f32)
+        kit_vanilla.container_panel_sdk(th, "yigd_ov_extra", "", er)
+        marrow.Ui.r#region("yigd_ov_extra_ex", er, true)
+        for i in 0u64..extras.len() {
+            let col: u64 = i / slots_high
+            let row: u64 = i % slots_high
+            let sr: marrow.Rect = marrow.rect(er.x + 6.0f32 + col.to_f32() * 18.0f32, er.y + 6.0f32 + row.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+            draw_overview_slot(th, mut ui, "yigd_ov_ex_$i", extras[i], sr, multi_rule)
+        }
+    }
+
+    // Center inventory panel.
+    let ir: marrow.Rect = marrow.rect(inv_x, inv_y, inv_w, inv_h)
+    kit_vanilla.container_panel_sdk(th, "yigd_ov_main", "", ir)
+    marrow.Ui.r#region("yigd_ov_main_ex", ir, true)
+
+    // Header info between armor column and right edge.
+    let tx: f32 = inv_x + 29.0f32
+    let msg_fit: str = fit_text(g.death_message, 138.0f32)
+    kit_vanilla.mc_label_styled_sdk("yigd_ov_msg", msg_fit, tx, inv_y + 9.0f32, 1.0f32, COL_INK_DARK, false)
+    if msg_fit != g.death_message && marrow.Ui.hit_test(marrow.rect(tx, inv_y + 8.0f32, 138.0f32, 11.0f32)) {
+        set_tip(mut ui, g.death_message)
+    }
+
+    let gx: i32 = g.pos.x
+    let gy: i32 = g.pos.y
+    let gz: i32 = g.pos.z
+    let coord_s: str = "X: $gx / Y: $gy / Z: $gz"
+    kit_vanilla.mc_label_styled_sdk("yigd_ov_pos", fit_text(coord_s, 138.0f32), tx, inv_y + 22.0f32, 1.0f32, COL_INK_DARK, false)
+
+    let dim_s: str = tr_dim(g.dim_name)
+    kit_vanilla.mc_label_styled_sdk("yigd_ov_dim", fit_text(dim_s, 138.0f32), tx, inv_y + 34.0f32, 1.0f32, COL_INK_MUTED, false)
+
+    let (st_lbl, st_col) = match g.status {
+        .Unclaimed => (tr("text.yigd.gui.status.unclaimed", "Unclaimed"), 0x7A56_00FFu32),
+        .Claimed => (tr("text.yigd.gui.status.claimed", "Claimed"), 0x1E6B_1EFFu32),
+        .Destroyed => (tr("text.yigd.gui.status.destroyed", "Destroyed"), 0x8B1E_1EFFu32),
+    }
+    let day_n: i64 = time_point_day(g.creation_time)
+    kit_vanilla.mc_label_styled_sdk("yigd_ov_st", "$st_lbl | Day $day_n", tx, inv_y + 46.0f32, 1.0f32, st_col, false)
+
+    // XP orb + 1px black-outlined `#80FF20` level (matches upstream `GraveOverviewGui.addXpInfo`).
+    let orb_r: marrow.Rect = marrow.rect(tx, inv_y + 59.0f32, 12.0f32, 12.0f32)
+    let _: bool = draw_sprite_16(SPR_EXP_ORB, orb_r)
+    let lvl: i32 = xp_to_levels(g.exp.stored_xp)
+    let lvl_s: str = "$lvl"
+    let lx: f32 = tx + 15.0f32
+    let ly: f32 = inv_y + 61.0f32
+    kit_vanilla.mc_label_styled_sdk("yigd_ov_xp_r", lvl_s, lx + 1.0f32, ly, 1.0f32, COL_BLACK, false)
+    kit_vanilla.mc_label_styled_sdk("yigd_ov_xp_l", lvl_s, lx - 1.0f32, ly, 1.0f32, COL_BLACK, false)
+    kit_vanilla.mc_label_styled_sdk("yigd_ov_xp_d", lvl_s, lx, ly + 1.0f32, 1.0f32, COL_BLACK, false)
+    kit_vanilla.mc_label_styled_sdk("yigd_ov_xp_u", lvl_s, lx, ly - 1.0f32, 1.0f32, COL_BLACK, false)
+    kit_vanilla.mc_label_styled_sdk("yigd_ov_xp_f", lvl_s, lx, ly, 1.0f32, COL_XP_GREEN, false)
+    let lw: f32 = marrow.Ui.measure_text(lvl_s, 0u8, 1.0f32, 0u8)
+    let sxp: i32 = g.exp.stored_xp
+    kit_vanilla.mc_label_styled_sdk("yigd_ov_xpp", "($sxp XP)", lx + lw + 5.0f32, ly, 1.0f32, COL_INK_MUTED, false)
+
+    // Armor slots (39 helmet top -> 36 boots bottom).
+    for a in 0u64..4u64 {
+        let si: u64 = 36u64 + a
+        let gi: GraveItem = if si < vis.items.len() { vis.items[si] } else { grave_item_empty() }
+        let row: u64 = 3u64 - a
+        let sr: marrow.Rect = marrow.rect(inv_x + 7.0f32, inv_y + 7.0f32 + row.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+        draw_overview_slot(th, mut ui, "yigd_ov_a_$a", gi, sr, multi_rule)
+    }
+    // Offhand slot (40).
+    let off_gi: GraveItem = if 40u64 < vis.items.len() { vis.items[40u64] } else { grave_item_empty() }
+    draw_overview_slot(th, mut ui, "yigd_ov_off", off_gi, marrow.rect(inv_x + 7.0f32 + 144.0f32, inv_y + 61.0f32, 18.0f32, 18.0f32), multi_rule)
+
+    // Main 3x9 slots (9..36).
+    for m in 0u64..27u64 {
+        let si: u64 = 9u64 + m
+        let gi: GraveItem = if si < vis.items.len() { vis.items[si] } else { grave_item_empty() }
+        let col: u64 = m % 9u64
+        let row: u64 = m / 9u64
+        let sr: marrow.Rect = marrow.rect(inv_x + 7.0f32 + col.to_f32() * 18.0f32, inv_y + 89.0f32 + row.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+        draw_overview_slot(th, mut ui, "yigd_ov_m_$m", gi, sr, multi_rule)
+    }
+    // Hotbar 1x9 slots (0..9).
+    for h in 0u64..9u64 {
+        let gi: GraveItem = if h < vis.items.len() { vis.items[h] } else { grave_item_empty() }
+        let sr: marrow.Rect = marrow.rect(inv_x + 7.0f32 + h.to_f32() * 18.0f32, inv_y + 147.0f32, 18.0f32, 18.0f32)
+        draw_overview_slot(th, mut ui, "yigd_ov_h_$h", gi, sr, multi_rule)
+    }
+
+    // Right button panel (filters + permission-gated actions).
+    let bx: f32 = inv_x + inv_w + 2.0f32
+    let br: marrow.Rect = marrow.rect(bx, inv_y, btn_w, btn_h)
+    kit_vanilla.container_panel_sdk(th, "yigd_ov_btns", "", br)
+    marrow.Ui.r#region("yigd_ov_btns_ex", br, true)
+
+    let c0: f32 = bx + 6.0f32
+    let by0: f32 = inv_y + 6.0f32
+    let t_grv: str = if flt.in_grave { tr("button.yigd.gui.view_grave_items", "Viewing Grave Items") } else { tr("button.yigd.gui.hide_grave_items", "Hiding Grave Items") }
+    if sprite_button(th, mut ui, "yigd_ov_f_grave", marrow.rect(c0, by0, 20.0f32, 20.0f32), if flt.in_grave { SPR_UNCLAIMED } else { SPR_UNCLAIMED_X }, t_grv, true) {
+        ui.overview_filter.in_grave = !ui.overview_filter.in_grave
+    }
+    let t_del: str = if flt.deleted { tr("button.yigd.gui.view_deleted_items", "Viewing Destroyed Items") } else { tr("button.yigd.gui.hide_deleted_items", "Hiding Destroyed Items") }
+    if sprite_button(th, mut ui, "yigd_ov_f_del", marrow.rect(c0, by0 + 22.0f32, 20.0f32, 20.0f32), if flt.deleted { SPR_TRASH } else { SPR_TRASH_X }, t_del, true) {
+        ui.overview_filter.deleted = !ui.overview_filter.deleted
+    }
+    let t_sb: str = if flt.kept { tr("button.yigd.gui.view_soulbound_items", "Viewing Soulbound Items") } else { tr("button.yigd.gui.hide_soulbound_items", "Hiding Soulbound Items") }
+    if item_button(th, mut ui, "yigd_ov_f_sb", marrow.rect(c0, by0 + 44.0f32, 20.0f32, 20.0f32), ID_ENCHANTED_BOOK, hashes.enchanted_book, true, !flt.kept, t_sb, true) {
+        ui.overview_filter.kept = !ui.overview_filter.kept
+    }
+    let t_drp: str = if flt.dropped { tr("button.yigd.gui.view_dropped_items", "Viewing Dropped Items") } else { tr("button.yigd.gui.hide_dropped_items", "Hiding Dropped Items") }
+    if sprite_button(th, mut ui, "yigd_ov_f_drop", marrow.rect(c0, by0 + 66.0f32, 20.0f32, 20.0f32), if flt.dropped { SPR_DROP } else { SPR_DROP_X }, t_drp, true) {
+        ui.overview_filter.dropped = !ui.overview_filter.dropped
+    }
+
+    if has_act_col {
+        let c1: f32 = c0 + 22.0f32
+        let ay: f32 = by0
+        if perms.can_restore {
+            if sprite_button(th, mut ui, "yigd_ov_restore", marrow.rect(c1, ay, 20.0f32, 20.0f32), SPR_RESTORE, tr("button.yigd.gui.restore", "Restore"), true) {
+                act.packets.push(.Restore { grave_id: g.grave_id, filter: ui.overview_filter })
+            }
+            ay += 22.0f32
+        }
+        if perms.can_rob {
+            if item_button(th, mut ui, "yigd_ov_rob", marrow.rect(c1, ay, 20.0f32, 20.0f32), ID_IRON_SHOVEL, hashes.iron_shovel, false, false, tr("button.yigd.gui.rob", "Rob"), true) {
+                act.packets.push(.Rob { grave_id: g.grave_id, filter: ui.overview_filter })
+            }
+            ay += 22.0f32
+        }
+        if perms.can_unlock {
+            let l_tip: str = if g.locked { tr("button.yigd.gui.locked", "Locked") } else { tr("button.yigd.gui.unlocked", "Unlocked") }
+            if sprite_button(th, mut ui, "yigd_ov_lock", marrow.rect(c1, ay, 20.0f32, 20.0f32), if g.locked { SPR_LOCKED } else { SPR_UNLOCKED }, l_tip, true) {
+                let next_locked: bool = !g.locked
+                act.packets.push(.Lock { grave_id: g.grave_id, locked: next_locked })
+                if ui.overview_grave is .Some(cur_g) {
+                    let cg: GraveRecord = grave_record_clone(cur_g)
+                    cg.locked = next_locked
+                    ui.overview_grave = .Some(move cg)
+                }
+            }
+            ay += 22.0f32
+        }
+        if perms.can_delete {
+            if sprite_button(th, mut ui, "yigd_ov_delete", marrow.rect(c1, ay, 20.0f32, 20.0f32), SPR_TRASH, tr("button.yigd.gui.delete", "Delete"), true) {
+                act.packets.push(.Delete { grave_id: g.grave_id })
+                act.close_screen = true
+            }
+            ay += 22.0f32
+        }
+        if perms.can_teleport {
+            if item_button(th, mut ui, "yigd_ov_tp", marrow.rect(c1, ay, 20.0f32, 20.0f32), ID_ENDER_PEARL, hashes.ender_pearl, false, false, tr("button.yigd.gui.teleport", "Teleport"), true) {
+                act.packets.push(.Teleport { grave_id: g.grave_id })
+                act.close_screen = true
+            }
+            ay += 22.0f32
+        }
+        if perms.obtainable_keys {
+            if item_button(th, mut ui, "yigd_ov_key", marrow.rect(c1, ay, 20.0f32, 20.0f32), ID_GRAVE_KEY, hashes.grave_key, false, false, tr("button.yigd.gui.obtain_keys", "Create Grave Key"), true) {
+                act.packets.push(.RequestKey { grave_id: g.grave_id })
+            }
+            ay += 22.0f32
+        }
+        if perms.obtainable_compass {
+            if item_button(th, mut ui, "yigd_ov_compass", marrow.rect(c1, ay, 20.0f32, 20.0f32), ID_RECOVERY_COMPASS, hashes.recovery_compass, false, false, tr("button.yigd.gui.obtain_compass", "Create Grave Compass"), true) {
+                act.packets.push(.RequestCompass { grave_id: g.grave_id })
+            }
+        }
+    }
+
+    if ui.prev != .None && ui.prev != .Overview {
+        let back_r: marrow.Rect = marrow.rect(inv_x, inv_y + inv_h + 4.0f32, 52.0f32, 18.0f32)
+        marrow.Ui.r#region("yigd_ov_back_ex", back_r, true)
+        if kit_vanilla.mc_button_sdk(th, "yigd_ov_back", tr("button.yigd.gui.back", "Back"), true, back_r) {
+            act.switch_to = .Some(ui.prev)
+        }
+    }
+}
+
+priv fn draw_selection_screen(
+    th: kit_vanilla.VanillaTheme,
+    mut ui: ClientUiState,
+    hashes: CachedHashes,
+    vw: f32,
+    vh: f32,
+    mut act: UiFrameActions,
+) needs { marrow.Ui, marrow.Assets } {
+    let pw: f32 = 278.0f32
+    let ph: f32 = 202.0f32
+    let px: f32 = snap((vw - pw) * 0.5f32)
+    let py: f32 = snap((vh - ph) * 0.5f32)
+    let pr: marrow.Rect = marrow.rect(px, py, pw, ph)
+    let owner_nm: str = if ui.sel_owner_name.is_empty() { "Player" } else { ui.sel_owner_name.clone() }
+    let title: str = replace_first(tr("text.yigd.gui.graves_of", "Graves of %s"), "%s", owner_nm)
+    kit_vanilla.container_panel_sdk(th, "yigd_sel_panel", "", pr)
+    marrow.Ui.r#region("yigd_sel_ex", pr, true)
+
+    kit_vanilla.mc_label_styled_sdk("yigd_sel_title", fit_text(title, 168.0f32), px + 8.0f32, py + 8.0f32, 1.0f32, COL_INK_DARK, false)
+
+    let cfg_r: marrow.Rect = marrow.rect(px + pw - 54.0f32, py + 5.0f32, 46.0f32, 16.0f32)
+    if kit_vanilla.mc_button_sdk(th, "yigd_sel_cfg", tr("button.yigd.gui.config", "Config"), true, cfg_r) {
+        act.switch_to = .Some(.Config)
+    }
+    if ui.prev == .Players {
+        let bk_r: marrow.Rect = marrow.rect(px + pw - 96.0f32, py + 5.0f32, 38.0f32, 16.0f32)
+        if kit_vanilla.mc_button_sdk(th, "yigd_sel_back", tr("button.yigd.gui.back", "Back"), true, bk_r) {
+            act.switch_to = .Some(.Players)
+        }
+    }
+
+    // Search field (two-step Escape).
+    let sr_box: marrow.Rect = marrow.rect(px + 8.0f32, py + 24.0f32, 236.0f32, 16.0f32)
+    let sr_res: marrow.InputResult = marrow.Ui.text_edit("yigd_sel_search", ui.sel_search, tr("text.yigd.gui.search", "Search..."), 64u32, sr_box, 0u8)
+    if sr_res.changed {
+        ui.sel_search = sr_res.value
+    }
+    ui.sel_search_focused = sr_res.focused
+
+    // Filter indices.
+    let vis_idx: Vec<u64> = Vec.new<u64>()
+    let q: str = ui.sel_search.trim()
+    for i in 0u64..ui.sel_graves.len() {
+        let ok_st: bool = match ui.sel_graves[i].status {
+            .Claimed => ui.sel_show_claimed,
+            .Unclaimed => ui.sel_show_unclaimed,
+            .Destroyed => ui.sel_show_destroyed,
+        }
+        if !ok_st { continue }
+        if !q.is_empty()
+            && !ascii_contains_ignore_case(ui.sel_graves[i].death_message, q)
+            && !ascii_contains_ignore_case(ui.sel_graves[i].dim_name, q)
+        {
+            continue
+        }
+        vis_idx.push(i)
+    }
+
+    // Single recessed list well + chunky scrollbar.
+    let well_r: marrow.Rect = marrow.rect(px + 8.0f32, py + 44.0f32, 224.0f32, 150.0f32)
+    let inner: marrow.Rect = draw_inset_well(well_r, COL_WELL_DARK)
+    let row_h: f32 = 26.0f32
+    let content_h: f32 = vis_idx.len().to_f32() * row_h
+    let scroll_y: f32 = marrow.Ui.scroll_offset("yigd_sel_scroll", inner, content_h, inner.h, row_h)
+    let sb_r: marrow.Rect = marrow.rect(px + 234.0f32, py + 44.0f32, 10.0f32, 150.0f32)
+    let new_sy: f32 = kit_vanilla.mc_scrollbar_sdk(th, "yigd_sel_sb", sb_r, inner.h, content_h, scroll_y)
+    if new_sy != scroll_y {
+        marrow.Ui.set_scroll_offset("yigd_sel_scroll", new_sy)
+    }
+
+    marrow.Ui.push_clip(inner)
+    if vis_idx.is_empty() {
+        kit_vanilla.mc_label_styled_sdk("yigd_sel_empty", tr("text.yigd.gui.no_graves", "No matching graves"), inner.x + 8.0f32, inner.y + 8.0f32, 1.0f32, COL_INK_SUB, true)
+    } else {
+        for k in 0u64..vis_idx.len() {
+            let ry: f32 = snap(inner.y + k.to_f32() * row_h - new_sy)
+            if ry + row_h < inner.y || ry > inner.y + inner.h {
+                continue
+            }
+            let gi: u64 = vis_idx[k]
+            let rr: marrow.Rect = marrow.rect(inner.x, ry, inner.w, row_h)
+            if (k & 1u64) == 1u64 {
+                fill_rect(rr, 0xFFFF_FF0Au32)
+            }
+            if ui.sel_show_status {
+                fill_rect(rr, status_tint_rgba(ui.sel_graves[gi].status))
+            }
+            let inter: marrow.Interaction = marrow.Ui.sense("yigd_sel_row_$k", .Button, ui.sel_graves[gi].death_message, rr)
+            if inter.hovered {
+                fill_rect(rr, COL_ROW_HOVER)
+            }
+            let ico: marrow.ItemView = icon_item_view(ID_GRAVE, hashes.grave, 0u32, false)
+            marrow.Ui.item("yigd_sel_ico_$k", ico, marrow.rect(rr.x + 4.0f32, rr.y + 5.0f32, 16.0f32, 16.0f32))
+            let msg_s: str = fit_text(ui.sel_graves[gi].death_message, rr.w - 28.0f32)
+            kit_vanilla.mc_label_styled_sdk("yigd_sel_m_$k", msg_s, rr.x + 24.0f32, rr.y + 3.0f32, 1.0f32, COL_INK_LIGHT, true)
+            let p: BlockCoord = ui.sel_graves[gi].pos
+            let ic: u32 = ui.sel_graves[gi].item_count
+            let lv: i32 = xp_to_levels(ui.sel_graves[gi].xp_points)
+            let sub_s: str = "${p.x}, ${p.y}, ${p.z} | $ic items | Lv $lv"
+            kit_vanilla.mc_label_styled_sdk("yigd_sel_s_$k", fit_text(sub_s, rr.w - 28.0f32), rr.x + 24.0f32, rr.y + 14.0f32, 1.0f32, COL_INK_SUB, true)
+            if inter.hovered && marrow.Ui.hit_test(inner) {
+                ui.tip_title = "X: ${p.x} / Y: ${p.y} / Z: ${p.z}"
+                ui.tip_lines.clear()
+                ui.tip_lines.push(tr_dim(ui.sel_graves[gi].dim_name))
+                ui.tip_lines.push("$ic items")
+                ui.tip_lines.push("$lv levels")
+                let st_s: str = match ui.sel_graves[gi].status {
+                    .Unclaimed => tr("text.yigd.gui.status.unclaimed", "Unclaimed"),
+                    .Claimed => tr("text.yigd.gui.status.claimed", "Claimed"),
+                    .Destroyed => tr("text.yigd.gui.status.destroyed", "Destroyed"),
+                }
+                ui.tip_lines.push(move st_s)
+            }
+            if inter.clicked {
+                act.packets.push(.RequestOverview { grave_id: ui.sel_graves[gi].id })
+            }
+        }
+    }
+    marrow.Ui.pop_clip()
+
+    // Right-side 4 filter toggles.
+    let fx: f32 = px + 249.0f32
+    let fy: f32 = py + 44.0f32
+    let tc: str = if ui.sel_show_claimed { tr("button.yigd.gui.viewing_claimed", "Viewing claimed graves") } else { tr("button.yigd.gui.hiding_claimed", "Hiding claimed graves") }
+    if sprite_button(th, mut ui, "yigd_sel_fc", marrow.rect(fx, fy, 20.0f32, 20.0f32), if ui.sel_show_claimed { SPR_CLAIMED } else { SPR_CLAIMED_X }, tc, true) {
+        ui.sel_show_claimed = !ui.sel_show_claimed
+    }
+    let tu: str = if ui.sel_show_unclaimed { tr("button.yigd.gui.viewing_unclaimed", "Viewing unclaimed graves") } else { tr("button.yigd.gui.hiding_unclaimed", "Hiding unclaimed graves") }
+    if sprite_button(th, mut ui, "yigd_sel_fu", marrow.rect(fx, fy + 24.0f32, 20.0f32, 20.0f32), if ui.sel_show_unclaimed { SPR_UNCLAIMED } else { SPR_UNCLAIMED_X }, tu, true) {
+        ui.sel_show_unclaimed = !ui.sel_show_unclaimed
+    }
+    let td: str = if ui.sel_show_destroyed { tr("button.yigd.gui.viewing_destroyed", "Viewing destroyed graves") } else { tr("button.yigd.gui.hiding_destroyed", "Hiding destroyed graves") }
+    if sprite_button(th, mut ui, "yigd_sel_fd", marrow.rect(fx, fy + 48.0f32, 20.0f32, 20.0f32), if ui.sel_show_destroyed { SPR_DESTROYED } else { SPR_DESTROYED_X }, td, true) {
+        ui.sel_show_destroyed = !ui.sel_show_destroyed
+    }
+    let ts: str = if ui.sel_show_status { tr("button.yigd.gui.showing_status", "Showing grave statuses") } else { tr("button.yigd.gui.hiding_status", "Hiding grave statuses") }
+    if sprite_button(th, mut ui, "yigd_sel_fs", marrow.rect(fx, fy + 72.0f32, 20.0f32, 20.0f32), if ui.sel_show_status { SPR_SHOW_STATUS } else { SPR_HIDE_STATUS }, ts, true) {
+        ui.sel_show_status = !ui.sel_show_status
+    }
+}
+
+priv fn draw_players_screen(
+    th: kit_vanilla.VanillaTheme,
+    mut ui: ClientUiState,
+    hashes: CachedHashes,
+    vw: f32,
+    vh: f32,
+    mut act: UiFrameActions,
+) needs { marrow.Ui, marrow.Assets } {
+    let pw: f32 = 264.0f32
+    let ph: f32 = 198.0f32
+    let px: f32 = snap((vw - pw) * 0.5f32)
+    let py: f32 = snap((vh - ph) * 0.5f32)
+    let pr: marrow.Rect = marrow.rect(px, py, pw, ph)
+    kit_vanilla.container_panel_sdk(th, "yigd_pl_panel", "", pr)
+    marrow.Ui.r#region("yigd_pl_ex", pr, true)
+
+    kit_vanilla.mc_label_styled_sdk("yigd_pl_title", tr("text.yigd.gui.players_on_server", "Players on the server"), px + 8.0f32, py + 8.0f32, 1.0f32, COL_INK_DARK, false)
+
+    let sr_box: marrow.Rect = marrow.rect(px + 8.0f32, py + 24.0f32, 224.0f32, 18.0f32)
+    let sr_res: marrow.InputResult = marrow.Ui.text_edit("yigd_pl_search", ui.players_search, tr("text.yigd.gui.search", "Search..."), 64u32, sr_box, 0u8)
+    if sr_res.changed { ui.players_search = sr_res.value }
+    ui.players_search_focused = sr_res.focused
+
+    let fb_r: marrow.Rect = marrow.rect(px + 236.0f32, py + 23.0f32, 20.0f32, 20.0f32)
+    let f_clicked: bool = if ui.players_filter == 0u8 {
+        item_button(th, mut ui, "yigd_pl_flt", fb_r, ID_BARRIER, hashes.barrier, false, false, tr("button.yigd.gui.showing_with_data", "Showing players with stored grave data"), true)
+    } else if ui.players_filter == 1u8 {
+        sprite_button(th, mut ui, "yigd_pl_flt", fb_r, SPR_CLAIMED, tr("button.yigd.gui.showing_with_claimed", "Showing players with claimed graves"), true)
+    } else if ui.players_filter == 2u8 {
+        sprite_button(th, mut ui, "yigd_pl_flt", fb_r, SPR_UNCLAIMED, tr("button.yigd.gui.showing_with_unclaimed", "Showing players with unclaimed graves"), true)
+    } else {
+        sprite_button(th, mut ui, "yigd_pl_flt", fb_r, SPR_DESTROYED, tr("button.yigd.gui.showing_with_destroyed", "Showing players with destroyed graves"), true)
+    }
+    if f_clicked {
+        ui.players_filter = (ui.players_filter + 1u8) % 4u8
+    }
+
+    let vis: Vec<u64> = Vec.new<u64>()
+    let q: str = ui.players_search.trim()
+    for i in 0u64..ui.players.len() {
+        let gc: u32 = ui.players[i].grave_count
+        let uc: u32 = ui.players[i].unclaimed_count
+        let dc: u32 = ui.players[i].destroyed_count
+        let cc: u32 = if gc >= uc + dc { gc - uc - dc } else { 0u32 }
+        let ok: bool = if ui.players_filter == 0u8 { true }
+            else if ui.players_filter == 1u8 { cc > 0u32 }
+            else if ui.players_filter == 2u8 { uc > 0u32 }
+            else { dc > 0u32 }
+        if !ok { continue }
+        if !q.is_empty() && !ascii_contains_ignore_case(ui.players[i].name, q) { continue }
+        vis.push(i)
+    }
+
+    let well_r: marrow.Rect = marrow.rect(px + 8.0f32, py + 46.0f32, 236.0f32, 144.0f32)
+    let inner: marrow.Rect = draw_inset_well(well_r, COL_WELL_DARK)
+    let row_h: f32 = 22.0f32
+    let content_h: f32 = vis.len().to_f32() * row_h
+    let sy: f32 = marrow.Ui.scroll_offset("yigd_pl_scroll", inner, content_h, inner.h, row_h)
+    let nsy: f32 = kit_vanilla.mc_scrollbar_sdk(th, "yigd_pl_sb", marrow.rect(px + 246.0f32, py + 46.0f32, 10.0f32, 144.0f32), inner.h, content_h, sy)
+    if nsy != sy { marrow.Ui.set_scroll_offset("yigd_pl_scroll", nsy) }
+
+    marrow.Ui.push_clip(inner)
+    if vis.is_empty() {
+        kit_vanilla.mc_label_styled_sdk("yigd_pl_empty", tr("text.yigd.gui.no_players", "No matching players"), inner.x + 8.0f32, inner.y + 8.0f32, 1.0f32, COL_INK_SUB, true)
+    } else {
+        for k in 0u64..vis.len() {
+            let ry: f32 = snap(inner.y + k.to_f32() * row_h - nsy)
+            if ry + row_h < inner.y || ry > inner.y + inner.h { continue }
+            let pi: u64 = vis[k]
+            let rr: marrow.Rect = marrow.rect(inner.x, ry, inner.w, row_h)
+            if (k & 1u64) == 1u64 { fill_rect(rr, 0xFFFF_FF0Au32) }
+            let nm: str = if ui.players[pi].name.is_empty() { "Player" } else { ui.players[pi].name.clone() }
+            let inter: marrow.Interaction = marrow.Ui.sense("yigd_pl_row_$k", .Button, nm, rr)
+            if inter.hovered { fill_rect(rr, COL_ROW_HOVER) }
+            marrow.Ui.item("yigd_pl_ico_$k", icon_item_view(ID_PLAYER_HEAD, hashes.player_head, 0u32, false), marrow.rect(rr.x + 4.0f32, rr.y + 3.0f32, 16.0f32, 16.0f32))
+            kit_vanilla.mc_label_styled_sdk("yigd_pl_nm_$k", fit_text(nm, 128.0f32), rr.x + 24.0f32, rr.y + 7.0f32, 1.0f32, COL_INK_LIGHT, true)
+            let uc: u32 = ui.players[pi].unclaimed_count
+            let dc: u32 = ui.players[pi].destroyed_count
+            let gc: u32 = ui.players[pi].grave_count
+            let cnt_s: str = "${uc}U / ${gc}T"
+            let cw: f32 = marrow.Ui.measure_text(cnt_s, 0u8, 1.0f32, 0u8)
+            kit_vanilla.mc_label_styled_sdk("yigd_pl_ct_$k", cnt_s, rr.x + rr.w - cw - 6.0f32, rr.y + 7.0f32, 1.0f32, COL_INK_SUB, true)
+            if inter.hovered && marrow.Ui.hit_test(inner) {
+                ui.tip_title = nm
+                ui.tip_lines.clear()
+                ui.tip_lines.push("$uc unclaimed graves")
+                ui.tip_lines.push("$dc destroyed graves")
+                ui.tip_lines.push("$gc total graves")
+            }
+            if inter.clicked {
+                act.packets.push(.RequestSelection { owner_uuid: ui.players[pi].uuid })
+            }
+        }
+    }
+    marrow.Ui.pop_clip()
+}
+
+priv fn cfg_bool_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    val: bool,
+    inner: marrow.Rect,
+    row: u32,
+    sy: f32,
+) -> bool needs { marrow.Ui } {
+    let rh: f32 = 22.0f32
+    let ry: f32 = snap(inner.y + row.to_f32() * rh - sy)
+    if ry + rh < inner.y || ry > inner.y + inner.h { return val }
+    if (row & 1u32) == 1u32 { fill_rect(marrow.rect(inner.x, ry, inner.w, rh), 0xFFFF_FF08u32) }
+    kit_vanilla.mc_label_styled_sdk("${id}_l", fit_text(label, inner.w - 110.0f32), inner.x + 6.0f32, ry + 7.0f32, 1.0f32, COL_INK_LIGHT, true)
+    let lbl_col: u32 = if val { 0x80FF_70FFu32 } else { 0xB8B8_C0FFu32 }
+    let lbl_txt: str = if val { "ON" } else { "OFF" }
+    let lw: f32 = marrow.Ui.measure_text(lbl_txt, 0u8, 1.0f32, 0u8)
+    kit_vanilla.mc_label_styled_sdk("${id}_st", lbl_txt, snap(inner.x + inner.w - 30.0f32 - lw), ry + 7.0f32, 1.0f32, lbl_col, true)
+    let br: marrow.Rect = marrow.rect(inner.x + inner.w - 24.0f32, ry + 2.0f32, 18.0f32, 18.0f32)
+    kit_vanilla.mc_toggle_sdk(th, id, "", val, br)
+}
+
+priv fn cfg_step_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    val: i32,
+    lo: i32,
+    hi: i32,
+    step: i32,
+    inner: marrow.Rect,
+    row: u32,
+    sy: f32,
+) -> i32 needs { marrow.Ui } {
+    let rh: f32 = 22.0f32
+    let ry: f32 = snap(inner.y + row.to_f32() * rh - sy)
+    if ry + rh < inner.y || ry > inner.y + inner.h { return val }
+    if (row & 1u32) == 1u32 { fill_rect(marrow.rect(inner.x, ry, inner.w, rh), 0xFFFF_FF08u32) }
+    kit_vanilla.mc_label_styled_sdk("${id}_l", fit_text(label, inner.w - 110.0f32), inner.x + 6.0f32, ry + 7.0f32, 1.0f32, COL_INK_LIGHT, true)
+    let cx: f32 = inner.x + inner.w - 98.0f32
+    let out: i32 = val
+    if kit_vanilla.mc_button_sdk(th, "${id}_m", "-", val > lo, marrow.rect(cx, ry + 2.0f32, 18.0f32, 18.0f32)) {
+        out = if val - step < lo { lo } else { val - step }
+    }
+    let vs: str = "$out"
+    let vw: f32 = marrow.Ui.measure_text(vs, 0u8, 1.0f32, 0u8)
+    kit_vanilla.mc_label_styled_sdk("${id}_v", vs, snap(cx + 46.0f32 - vw * 0.5f32), ry + 7.0f32, 1.0f32, COL_INK_LIGHT, true)
+    if kit_vanilla.mc_button_sdk(th, "${id}_p", "+", val < hi, marrow.rect(cx + 74.0f32, ry + 2.0f32, 18.0f32, 18.0f32)) {
+        out = if val + step > hi { hi } else { val + step }
+    }
+    out
+}
+
+priv fn cfg_cycle_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    cur_label: str,
+    inner: marrow.Rect,
+    row: u32,
+    sy: f32,
+) -> bool needs { marrow.Ui } {
+    let rh: f32 = 22.0f32
+    let ry: f32 = snap(inner.y + row.to_f32() * rh - sy)
+    if ry + rh < inner.y || ry > inner.y + inner.h { return false }
+    if (row & 1u32) == 1u32 { fill_rect(marrow.rect(inner.x, ry, inner.w, rh), 0xFFFF_FF08u32) }
+    kit_vanilla.mc_label_styled_sdk("${id}_l", fit_text(label, inner.w - 110.0f32), inner.x + 6.0f32, ry + 7.0f32, 1.0f32, COL_INK_LIGHT, true)
+    let br: marrow.Rect = marrow.rect(inner.x + inner.w - 98.0f32, ry + 2.0f32, 92.0f32, 18.0f32)
+    kit_vanilla.mc_button_sdk(th, id, fit_text(cur_label, 84.0f32), true, br)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_time_unit(u: TimeUnitCfg) -> TimeUnitCfg {
+    match u { .Seconds => .Minutes, .Minutes => .Hours, .Hours => .Days, .Days => .Seconds }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_drop_rule(r: DropRule) -> DropRule {
+    match r { .PutInGrave => .Drop, .Drop => .Keep, .Keep => .Destroy, .Destroy => .PutInGrave }
+}
+
+priv fn draw_config_screen(
+    th: kit_vanilla.VanillaTheme,
+    mut ui: ClientUiState,
+    vw: f32,
+    vh: f32,
+    mut act: UiFrameActions,
+) needs { marrow.Ui, marrow.Assets } {
+    let pw: f32 = 340.0f32
+    let ph: f32 = 210.0f32
+    let px: f32 = snap((vw - pw) * 0.5f32)
+    let py: f32 = snap((vh - ph) * 0.5f32 + 8.0f32)
+
+    // Top fused stone tabs.
+    let tabs: [str; 6] = ["Grave", "Inv/XP", "Respawn", "Extra", "Render", "Cmds"]
+    let tab_r: marrow.Rect = marrow.rect(px + 4.0f32, py - 18.0f32, pw - 8.0f32, 20.0f32)
+    let new_tab: u32 = kit_vanilla.mc_tabs_sdk(th, "yigd_cfg_tab", tabs, ui.cfg_tab, tab_r)
+    if new_tab != ui.cfg_tab {
+        ui.cfg_tab = new_tab
+        marrow.Ui.set_scroll_offset("yigd_cfg_scroll", 0.0f32)
+    }
+    marrow.Ui.r#region("yigd_cfg_tabs_ex", tab_r, true)
+
+    let pr: marrow.Rect = marrow.rect(px, py, pw, ph)
+    kit_vanilla.container_panel_sdk(th, "yigd_cfg_panel", "", pr)
+    marrow.Ui.r#region("yigd_cfg_ex", pr, true)
+    kit_vanilla.mc_label_styled_sdk("yigd_cfg_title", tr("text.yigd.gui.config_title", "You're in Grave Danger Config"), px + 10.0f32, py + 8.0f32, 1.0f32, COL_INK_DARK, false)
+
+    let rows_in_tab: u32 = if ui.cfg_tab == 0u32 { 27u32 }
+        else if ui.cfg_tab == 1u32 { 13u32 }
+        else if ui.cfg_tab == 2u32 { 6u32 }
+        else if ui.cfg_tab == 3u32 { 19u32 }
+        else if ui.cfg_tab == 4u32 { 6u32 }
+        else { 12u32 }
+
+    let well_r: marrow.Rect = marrow.rect(px + 8.0f32, py + 22.0f32, pw - 28.0f32, ph - 54.0f32)
+    let inner: marrow.Rect = draw_inset_well(well_r, COL_WELL_DARK)
+    let content_h: f32 = rows_in_tab.to_f32() * 22.0f32
+    let sy: f32 = marrow.Ui.scroll_offset("yigd_cfg_scroll", inner, content_h, inner.h, 22.0f32)
+    let nsy: f32 = kit_vanilla.mc_scrollbar_sdk(th, "yigd_cfg_sb", marrow.rect(px + pw - 18.0f32, py + 22.0f32, 10.0f32, ph - 54.0f32), inner.h, content_h, sy)
+    if nsy != sy { marrow.Ui.set_scroll_offset("yigd_cfg_scroll", nsy) }
+
+    marrow.Ui.push_clip(inner)
+    if ui.cfg_tab == 0u32 {
+        ui.cfg_draft.grave.enabled = cfg_bool_row(th, "cg_en", "Graves Enabled", ui.cfg_draft.grave.enabled, inner, 0u32, nsy)
+        ui.cfg_draft.grave.store_items = cfg_bool_row(th, "cg_si", "Store Items", ui.cfg_draft.grave.store_items, inner, 1u32, nsy)
+        ui.cfg_draft.grave.store_xp = cfg_bool_row(th, "cg_sx", "Store EXP", ui.cfg_draft.grave.store_xp, inner, 2u32, nsy)
+        ui.cfg_draft.grave.inform_grave_location = cfg_bool_row(th, "cg_inf", "Inform Grave Location", ui.cfg_draft.grave.inform_grave_location, inner, 3u32, nsy)
+        ui.cfg_draft.grave.retrieve_methods.on_click = cfg_bool_row(th, "cg_rc", "Retrieve: On Click", ui.cfg_draft.grave.retrieve_methods.on_click, inner, 4u32, nsy)
+        ui.cfg_draft.grave.retrieve_methods.on_break = cfg_bool_row(th, "cg_rb", "Retrieve: On Break", ui.cfg_draft.grave.retrieve_methods.on_break, inner, 5u32, nsy)
+        ui.cfg_draft.grave.retrieve_methods.on_sneak = cfg_bool_row(th, "cg_rs", "Retrieve: On Sneak", ui.cfg_draft.grave.retrieve_methods.on_sneak, inner, 6u32, nsy)
+        ui.cfg_draft.grave.retrieve_methods.on_stand = cfg_bool_row(th, "cg_rt", "Retrieve: On Stand", ui.cfg_draft.grave.retrieve_methods.on_stand, inner, 7u32, nsy)
+        if cfg_cycle_row(th, "cg_cp", "Claim Priority", priority_name(ui.cfg_draft.grave.claim_priority), inner, 8u32, nsy) {
+            ui.cfg_draft.grave.claim_priority = if ui.cfg_draft.grave.claim_priority == .Grave { .Inventory } else { .Grave }
+        }
+        ui.cfg_draft.grave.merge_stacks_on_retrieve = cfg_bool_row(th, "cg_ms", "Merge Stacks on Retrieve", ui.cfg_draft.grave.merge_stacks_on_retrieve, inner, 9u32, nsy)
+        if cfg_cycle_row(th, "cg_dt", "Drop on Retrieve", drop_type_name(ui.cfg_draft.grave.drop_on_retrieve), inner, 10u32, nsy) {
+            ui.cfg_draft.grave.drop_on_retrieve = if ui.cfg_draft.grave.drop_on_retrieve == .InInventory { .OnGround } else { .InInventory }
+        }
+        ui.cfg_draft.grave.require_shovel_to_loot = cfg_bool_row(th, "cg_sh", "Require Shovel to Loot", ui.cfg_draft.grave.require_shovel_to_loot, inner, 11u32, nsy)
+        ui.cfg_draft.grave.drop_grave_block = cfg_bool_row(th, "cg_dg", "Drop Grave Block", ui.cfg_draft.grave.drop_grave_block, inner, 12u32, nsy)
+        ui.cfg_draft.grave.generate_empty_graves = cfg_bool_row(th, "cg_ge", "Generate Empty Graves", ui.cfg_draft.grave.generate_empty_graves, inner, 13u32, nsy)
+        ui.cfg_draft.grave.treat_binding_curse = cfg_bool_row(th, "cg_bc", "Handle Curse of Binding", ui.cfg_draft.grave.treat_binding_curse, inner, 14u32, nsy)
+        ui.cfg_draft.grave.generate_grave_in_void = cfg_bool_row(th, "cg_vd", "Generate Grave in Void", ui.cfg_draft.grave.generate_grave_in_void, inner, 15u32, nsy)
+        ui.cfg_draft.grave.generate_on_last_ground_pos = cfg_bool_row(th, "cg_lg", "Use Last Ground Pos", ui.cfg_draft.grave.generate_on_last_ground_pos, inner, 16u32, nsy)
+        ui.cfg_draft.grave.try_generate_on_ground = cfg_bool_row(th, "cg_tg", "Try Generate on Ground", ui.cfg_draft.grave.try_generate_on_ground, inner, 17u32, nsy)
+        ui.cfg_draft.grave.block_under_grave.enabled = cfg_bool_row(th, "cg_bu", "Block Under Grave", ui.cfg_draft.grave.block_under_grave.enabled, inner, 18u32, nsy)
+        ui.cfg_draft.grave.replace_old_when_claimed = cfg_bool_row(th, "cg_ro", "Replace Old Block", ui.cfg_draft.grave.replace_old_when_claimed, inner, 19u32, nsy)
+        ui.cfg_draft.grave.persistent_graves.enabled = cfg_bool_row(th, "cg_pg", "Persistent Graves", ui.cfg_draft.grave.persistent_graves.enabled, inner, 20u32, nsy)
+        ui.cfg_draft.grave.unlockable = cfg_bool_row(th, "cg_ul", "Unlockable via GUI", ui.cfg_draft.grave.unlockable, inner, 21u32, nsy)
+        ui.cfg_draft.grave.grave_robbing.enabled = cfg_bool_row(th, "cg_rbe", "Grave Robbing Enabled", ui.cfg_draft.grave.grave_robbing.enabled, inner, 22u32, nsy)
+        ui.cfg_draft.grave.grave_robbing.killer_skip_wait_time = cfg_bool_row(th, "cg_rbk", "Killer Skips Wait Time", ui.cfg_draft.grave.grave_robbing.killer_skip_wait_time, inner, 23u32, nsy)
+        ui.cfg_draft.grave.grave_robbing.after_time = cfg_step_row(th, "cg_rbt", "Rob After Time", ui.cfg_draft.grave.grave_robbing.after_time, 0i32, 9999i32, 1i32, inner, 24u32, nsy)
+        if cfg_cycle_row(th, "cg_rbu", "Rob Time Unit", time_unit_name(ui.cfg_draft.grave.grave_robbing.time_unit), inner, 25u32, nsy) {
+            ui.cfg_draft.grave.grave_robbing.time_unit = next_time_unit(ui.cfg_draft.grave.grave_robbing.time_unit)
+        }
+        if cfg_cycle_row(th, "cg_rbp", "Rob Priority", priority_name(ui.cfg_draft.grave.grave_robbing.rob_priority), inner, 26u32, nsy) {
+            ui.cfg_draft.grave.grave_robbing.rob_priority = if ui.cfg_draft.grave.grave_robbing.rob_priority == .Grave { .Inventory } else { .Grave }
+        }
+    } else if ui.cfg_tab == 1u32 {
+        ui.cfg_draft.inventory.drop_player_head = cfg_bool_row(th, "ci_ph", "Drop Player Head", ui.cfg_draft.inventory.drop_player_head, inner, 0u32, nsy)
+        ui.cfg_draft.inventory.lose_soulbound_level_on_death = cfg_bool_row(th, "ci_ls", "Lose Soulbound Level", ui.cfg_draft.inventory.lose_soulbound_level_on_death, inner, 1u32, nsy)
+        if cfg_cycle_row(th, "cx_bh", "EXP Drop Behaviour", exp_behaviour_name(ui.cfg_draft.exp.drop_behaviour), inner, 2u32, nsy) {
+            ui.cfg_draft.exp.drop_behaviour = match ui.cfg_draft.exp.drop_behaviour {
+                .BestOfBoth => .Percentage,
+                .Percentage => .Vanilla,
+                .Vanilla => .WorstOfBoth,
+                .WorstOfBoth => .BestOfBoth,
+            }
+        }
+        ui.cfg_draft.exp.drop_percentage = cfg_step_row(th, "cx_dp", "EXP Drop %", ui.cfg_draft.exp.drop_percentage, 0i32, 100i32, 5i32, inner, 3u32, nsy)
+        ui.cfg_draft.exp.keep_percentage = cfg_step_row(th, "cx_kp", "EXP Keep %", ui.cfg_draft.exp.keep_percentage, 0i32, 100i32, 5i32, inner, 4u32, nsy)
+        ui.cfg_draft.inventory.item_loss.enabled = cfg_bool_row(th, "cl_en", "Item Loss Enabled", ui.cfg_draft.inventory.item_loss.enabled, inner, 5u32, nsy)
+        ui.cfg_draft.inventory.item_loss.affect_stacks = cfg_bool_row(th, "cl_as", "Loss: Affect Stacks", ui.cfg_draft.inventory.item_loss.affect_stacks, inner, 6u32, nsy)
+        ui.cfg_draft.inventory.item_loss.use_percent_range = cfg_bool_row(th, "cl_pr", "Loss: Percent Range", ui.cfg_draft.inventory.item_loss.use_percent_range, inner, 7u32, nsy)
+        ui.cfg_draft.inventory.item_loss.loss_range_from = cfg_step_row(th, "cl_rf", "Loss: Range From", ui.cfg_draft.inventory.item_loss.loss_range_from, 0i32, 100i32, 5i32, inner, 8u32, nsy)
+        ui.cfg_draft.inventory.item_loss.loss_range_to = cfg_step_row(th, "cl_rt", "Loss: Range To", ui.cfg_draft.inventory.item_loss.loss_range_to, 0i32, 100i32, 5i32, inner, 9u32, nsy)
+        ui.cfg_draft.inventory.item_loss.percent_chance_of_loss = cfg_step_row(th, "cl_pc", "Loss: % Chance", ui.cfg_draft.inventory.item_loss.percent_chance_of_loss, 0i32, 100i32, 5i32, inner, 10u32, nsy)
+        if cfg_cycle_row(th, "cl_dr", "Loss: Drop Rule", drop_rule_name(ui.cfg_draft.inventory.item_loss.loss_drop_rule), inner, 11u32, nsy) {
+            ui.cfg_draft.inventory.item_loss.loss_drop_rule = next_drop_rule(ui.cfg_draft.inventory.item_loss.loss_drop_rule)
+        }
+        ui.cfg_draft.inventory.item_loss.can_lose_soulbound = cfg_bool_row(th, "cl_sb", "Loss: Can Lose Soulbound", ui.cfg_draft.inventory.item_loss.can_lose_soulbound, inner, 12u32, nsy)
+    } else if ui.cfg_tab == 2u32 {
+        ui.cfg_draft.respawn.respawn_health = cfg_step_row(th, "cr_hp", "Respawn Health (-1=def)", ui.cfg_draft.respawn.respawn_health, -1i32, 100i32, 1i32, inner, 0u32, nsy)
+        ui.cfg_draft.respawn.reset_hunger = cfg_bool_row(th, "cr_rh", "Reset Hunger", ui.cfg_draft.respawn.reset_hunger, inner, 1u32, nsy)
+        ui.cfg_draft.respawn.respawn_hunger = cfg_step_row(th, "cr_hu", "Respawn Hunger (-1=def)", ui.cfg_draft.respawn.respawn_hunger, -1i32, 20i32, 1i32, inner, 2u32, nsy)
+        ui.cfg_draft.respawn.reset_saturation = cfg_bool_row(th, "cr_rs", "Reset Saturation", ui.cfg_draft.respawn.reset_saturation, inner, 3u32, nsy)
+        let sat_i: i32 = cfg_step_row(th, "cr_sa", "Respawn Sat (-1=def)", ui.cfg_draft.respawn.respawn_saturation.to_i32(), -1i32, 20i32, 1i32, inner, 4u32, nsy)
+        ui.cfg_draft.respawn.respawn_saturation = sat_i.to_f32()
+        ui.cfg_draft.respawn.treat_binding_curse = cfg_bool_row(th, "cr_bc", "Handle Curse of Binding", ui.cfg_draft.respawn.treat_binding_curse, inner, 5u32, nsy)
+    } else if ui.cfg_tab == 3u32 {
+        ui.cfg_draft.extra.enable_soulbound = cfg_bool_row(th, "ce_sb", "Enable Soulbound", ui.cfg_draft.extra.enable_soulbound, inner, 0u32, nsy)
+        ui.cfg_draft.extra.death_sight.enabled = cfg_bool_row(th, "ce_ds", "Enable Death Sight", ui.cfg_draft.extra.death_sight.enabled, inner, 1u32, nsy)
+        let dsr: i32 = cfg_step_row(th, "ce_dsr", "Death Sight Range", ui.cfg_draft.extra.death_sight.range.to_i32(), 4i32, 256i32, 4i32, inner, 2u32, nsy)
+        ui.cfg_draft.extra.death_sight.range = dsr.to_f64()
+        if cfg_cycle_row(th, "ce_dst", "Death Sight Targets", death_sight_target_name(ui.cfg_draft.extra.death_sight.targets), inner, 3u32, nsy) {
+            ui.cfg_draft.extra.death_sight.targets = match ui.cfg_draft.extra.death_sight.targets {
+                .OwnGraves => .PlayerGraves, .PlayerGraves => .AllGraves, .AllGraves => .OwnGraves,
+            }
+        }
+        ui.cfg_draft.extra.grave_keys.enabled = cfg_bool_row(th, "ce_ke", "Grave Keys Enabled", ui.cfg_draft.extra.grave_keys.enabled, inner, 4u32, nsy)
+        ui.cfg_draft.extra.grave_keys.required = cfg_bool_row(th, "ce_kq", "Grave Keys Required", ui.cfg_draft.extra.grave_keys.required, inner, 5u32, nsy)
+        ui.cfg_draft.extra.grave_keys.rebindable = cfg_bool_row(th, "ce_kr", "Grave Keys Rebindable", ui.cfg_draft.extra.grave_keys.rebindable, inner, 6u32, nsy)
+        ui.cfg_draft.extra.grave_keys.receive_on_respawn = cfg_bool_row(th, "ce_kp", "Key on Respawn", ui.cfg_draft.extra.grave_keys.receive_on_respawn, inner, 7u32, nsy)
+        ui.cfg_draft.extra.grave_keys.obtainable_from_gui = cfg_bool_row(th, "ce_kg", "Key from GUI", ui.cfg_draft.extra.grave_keys.obtainable_from_gui, inner, 8u32, nsy)
+        if cfg_cycle_row(th, "ce_kt", "Key Targeting", key_targeting_name(ui.cfg_draft.extra.grave_keys.targeting), inner, 9u32, nsy) {
+            ui.cfg_draft.extra.grave_keys.targeting = match ui.cfg_draft.extra.grave_keys.targeting {
+                .AnyGrave => .PlayerGrave, .PlayerGrave => .SpecificGrave, .SpecificGrave => .AnyGrave,
+            }
+        }
+        ui.cfg_draft.extra.death_scroll.enabled = cfg_bool_row(th, "ce_se", "Death Scroll Enabled", ui.cfg_draft.extra.death_scroll.enabled, inner, 10u32, nsy)
+        ui.cfg_draft.extra.death_scroll.rebindable = cfg_bool_row(th, "ce_sr", "Scroll Rebindable", ui.cfg_draft.extra.death_scroll.rebindable, inner, 11u32, nsy)
+        ui.cfg_draft.extra.death_scroll.receive_on_respawn = cfg_bool_row(th, "ce_sp", "Scroll on Respawn", ui.cfg_draft.extra.death_scroll.receive_on_respawn, inner, 12u32, nsy)
+        ui.cfg_draft.extra.death_scroll.consume_on_use = cfg_bool_row(th, "ce_sc", "Scroll Consume on Use", ui.cfg_draft.extra.death_scroll.consume_on_use, inner, 13u32, nsy)
+        if cfg_cycle_row(th, "ce_sf", "Scroll Function", scroll_fn_name(ui.cfg_draft.extra.death_scroll.click_function), inner, 14u32, nsy) {
+            ui.cfg_draft.extra.death_scroll.click_function = match ui.cfg_draft.extra.death_scroll.click_function {
+                .ViewContents => .RestoreContents, .RestoreContents => .TeleportToLocation, .TeleportToLocation => .ViewContents,
+            }
+        }
+        ui.cfg_draft.extra.grave_compass.receive_on_respawn = cfg_bool_row(th, "ce_cp", "Compass on Respawn", ui.cfg_draft.extra.grave_compass.receive_on_respawn, inner, 15u32, nsy)
+        ui.cfg_draft.extra.grave_compass.consume_on_use = cfg_bool_row(th, "ce_cc", "Compass Consume on Use", ui.cfg_draft.extra.grave_compass.consume_on_use, inner, 16u32, nsy)
+        ui.cfg_draft.extra.grave_compass.delete_when_unlinked = cfg_bool_row(th, "ce_cd", "Delete Unlinked Compass", ui.cfg_draft.extra.grave_compass.delete_when_unlinked, inner, 17u32, nsy)
+        if cfg_cycle_row(th, "ce_ct", "Compass Closest Mode", compass_target_name(ui.cfg_draft.extra.grave_compass.point_to_closest), inner, 18u32, nsy) {
+            ui.cfg_draft.extra.grave_compass.point_to_closest = match ui.cfg_draft.extra.grave_compass.point_to_closest {
+                .Disabled => .Player, .Player => .All, .All => .Disabled,
+            }
+        }
+    } else if ui.cfg_tab == 4u32 {
+        ui.cfg_draft.rendering.use_custom_feature_renderer = cfg_bool_row(th, "cv_cf", "Custom 3D Renderer", ui.cfg_draft.rendering.use_custom_feature_renderer, inner, 0u32, nsy)
+        ui.cfg_draft.rendering.use_skull_renderer = cfg_bool_row(th, "cv_sk", "Render Grave Skulls", ui.cfg_draft.rendering.use_skull_renderer, inner, 1u32, nsy)
+        ui.cfg_draft.rendering.use_text_renderer = cfg_bool_row(th, "cv_tx", "Render Grave Text", ui.cfg_draft.rendering.use_text_renderer, inner, 2u32, nsy)
+        ui.cfg_draft.rendering.adapt_renderer = cfg_bool_row(th, "cv_ad", "Adapt to Block Under", ui.cfg_draft.rendering.adapt_renderer, inner, 3u32, nsy)
+        ui.cfg_draft.rendering.use_glowing_effect = cfg_bool_row(th, "cv_gl", "Glowing Outline", ui.cfg_draft.rendering.use_glowing_effect, inner, 4u32, nsy)
+        ui.cfg_draft.rendering.glowing_distance = cfg_step_row(th, "cv_gd", "Glowing Distance", ui.cfg_draft.rendering.glowing_distance, 0i32, 128i32, 5i32, inner, 5u32, nsy)
+    } else {
+        ui.cfg_draft.command.base_permission_level = cfg_step_row(th, "cm_b", "Perm: Base", ui.cfg_draft.command.base_permission_level.to_i32(), 0i32, 4i32, 1i32, inner, 0u32, nsy).to_u8()
+        ui.cfg_draft.command.view_latest_permission_level = cfg_step_row(th, "cm_vl", "Perm: View Latest", ui.cfg_draft.command.view_latest_permission_level.to_i32(), 0i32, 4i32, 1i32, inner, 1u32, nsy).to_u8()
+        ui.cfg_draft.command.view_self_permission_level = cfg_step_row(th, "cm_vs", "Perm: View Self", ui.cfg_draft.command.view_self_permission_level.to_i32(), 0i32, 4i32, 1i32, inner, 2u32, nsy).to_u8()
+        ui.cfg_draft.command.view_user_permission_level = cfg_step_row(th, "cm_vu", "Perm: View User", ui.cfg_draft.command.view_user_permission_level.to_i32(), 0i32, 4i32, 1i32, inner, 3u32, nsy).to_u8()
+        ui.cfg_draft.command.view_all_permission_level = cfg_step_row(th, "cm_va", "Perm: Moderate", ui.cfg_draft.command.view_all_permission_level.to_i32(), 0i32, 4i32, 1i32, inner, 4u32, nsy).to_u8()
+        ui.cfg_draft.command.restore_permission_level = cfg_step_row(th, "cm_rs", "Perm: Restore", ui.cfg_draft.command.restore_permission_level.to_i32(), 0i32, 4i32, 1i32, inner, 5u32, nsy).to_u8()
+        ui.cfg_draft.command.rob_permission_level = cfg_step_row(th, "cm_rb", "Perm: Rob", ui.cfg_draft.command.rob_permission_level.to_i32(), 0i32, 4i32, 1i32, inner, 6u32, nsy).to_u8()
+        ui.cfg_draft.command.whitelist_permission_level = cfg_step_row(th, "cm_wl", "Perm: Whitelist", ui.cfg_draft.command.whitelist_permission_level.to_i32(), 0i32, 4i32, 1i32, inner, 7u32, nsy).to_u8()
+        ui.cfg_draft.command.delete_permission_level = cfg_step_row(th, "cm_dl", "Perm: Delete", ui.cfg_draft.command.delete_permission_level.to_i32(), 0i32, 4i32, 1i32, inner, 8u32, nsy).to_u8()
+        ui.cfg_draft.command.unlock_permission_level = cfg_step_row(th, "cm_ul", "Perm: Unlock", ui.cfg_draft.command.unlock_permission_level.to_i32(), 0i32, 4i32, 1i32, inner, 9u32, nsy).to_u8()
+        ui.cfg_draft.compat.enable_accessories_compat = cfg_bool_row(th, "cm_ac", "Accessories Compat", ui.cfg_draft.compat.enable_accessories_compat, inner, 10u32, nsy)
+        ui.cfg_draft.grave.max_backups_per_person = cfg_step_row(th, "cm_mb", "Max Backups / Player", ui.cfg_draft.grave.max_backups_per_person, 1i32, 500i32, 10i32, inner, 11u32, nsy)
+    }
+    marrow.Ui.pop_clip()
+
+    // Footer buttons.
+    let fy: f32 = py + ph - 26.0f32
+    if kit_vanilla.mc_button_sdk(th, "yigd_cfg_reset", tr("button.yigd.gui.reset", "Reset"), true, marrow.rect(px + 8.0f32, fy, 72.0f32, 18.0f32)) {
+        ui.cfg_draft = config_default()
+    }
+    if kit_vanilla.mc_button_sdk(th, "yigd_cfg_cancel", tr("button.yigd.gui.cancel", "Cancel"), true, marrow.rect(px + pw - 158.0f32, fy, 72.0f32, 18.0f32)) {
+        if ui.prev != .None && ui.prev != .Config {
+            act.switch_to = .Some(ui.prev)
+        } else {
+            act.close_screen = true
+        }
+    }
+    if kit_vanilla.mc_button_sdk(th, "yigd_cfg_save", tr("button.yigd.gui.save", "Save"), true, marrow.rect(px + pw - 80.0f32, fy, 72.0f32, 18.0f32)) {
+        config_sanitize(mut ui.cfg_draft)
+        act.save_config = true
+        act.packets.push(.UpdateConfig {
+            claim: ui.cfg_draft.grave.claim_priority
+            rob: ui.cfg_draft.grave.grave_robbing.rob_priority
+        })
+        if ui.prev != .None && ui.prev != .Config {
+            act.switch_to = .Some(ui.prev)
+        } else {
+            act.close_screen = true
+        }
+    }
+}
+
+/// Draws the active `yigd` screen (if any) and returns queued user actions.
+pub fn render_active_gui(
+    mut ui: ClientUiState,
+    hashes: CachedHashes,
+) -> UiFrameActions needs { marrow.Ui, marrow.Assets, marrow.WorldRead } {
+    let act: UiFrameActions = UiFrameActions {
+        packets: Vec.new<C2sPacket>()
+        close_screen: false
+        switch_to: .None
+        save_config: false
+    }
+    if ui.active == .None {
+        return act
+    }
+    let (vw, vh) = marrow.Ui.viewport()
+    if !(vw > 0.0f32) || !(vh > 0.0f32) {
+        return act
+    }
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    ui.tip_title = ""
+    ui.tip_lines.clear()
+
+    // Opt out of external MouseTweaks/wheel slot drags on our read-only preview screens.
+    marrow.Ui.set_screen_menu_meta(
+        marrow.MENU_SCREEN_FLAG_DISABLE_TWEAKS | marrow.MENU_SCREEN_FLAG_DISABLE_WHEEL,
+        marrow.item_view_empty(),
+    )
+
+    // Translucent dark backdrop capturing clicks so nothing hits the 3D world.
+    fill_rect(marrow.rect(0.0f32, 0.0f32, vw, vh), COL_BACKDROP)
+    marrow.Ui.capture_mouse()
+
+    match ui.active {
+        .Overview => draw_overview_screen(th, mut ui, hashes, vw, vh, mut act),
+        .Selection => draw_selection_screen(th, mut ui, hashes, vw, vh, mut act),
+        .Players => draw_players_screen(th, mut ui, hashes, vw, vh, mut act),
+        .Config => draw_config_screen(th, mut ui, vw, vh, mut act),
+        .None => {},
+    }
+
+    if !ui.tip_title.is_empty() {
+        kit_vanilla.mc_tooltip_sdk("yigd_tip", ui.tip_title, ui.tip_lines.view_of())
+    }
+    act
+}

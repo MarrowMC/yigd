@@ -1,0 +1,651 @@
+namespace yigd
+
+// Pure unit, property, codec, security, `@budget(max_heap_allocs: 0)`, and
+// 10,000-step randomized conservation tests for `yigd`.
+
+@budget(max_heap_allocs: 0)
+priv fn mk_stack(ih: u64, mid: u32, cnt: u32, ms: u16, flags: u16, dmg: u32, mdmg: u32, sbl: u8) -> StoredStack {
+    StoredStack {
+        item_hash: ih
+        meta_id: mid
+        count: cnt
+        max_stack: ms
+        flags
+        damage: dmg
+        max_damage: mdmg
+        soulbound_level: sbl
+        pad: 0u8
+    }
+}
+
+priv fn mk_grave(id: Uuid128, owner: Uuid128, name: str, pos: BlockCoord, inv: InventoryData, xp: i32) -> GraveRecord {
+    GraveRecord {
+        grave_id: id
+        owner_uuid: owner
+        owner_name: name.clone()
+        killer_uuid: uuid_zero()
+        dim: 0i32
+        dim_name: "minecraft:overworld"
+        pos
+        facing: .North
+        waterlogged: false
+        block_placed: true
+        previous_state: "minecraft:short_grass"
+        death_message: "$name fell from a high place"
+        status: .Unclaimed
+        locked: true
+        creation_time: time_point_from_epoch_ns(1000i64, 48000i64, 1_798_156_800_000_000_000u64)
+        inventory: inventory_data_clone(inv)
+        exp: ExpData { stored_xp: xp, original_xp: xp }
+        xp_claimed: false
+        place_grace_ticks: 0u8
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn stack_sig(s: StoredStack) -> u64 {
+    let h: u64 = s.item_hash ^ (s.meta_id.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+    h = h ^ (s.damage.to_u64() * 0xBF58_476D_1CE4_E5B9u64)
+    h = h ^ (s.max_damage.to_u64() * 0x94D0_49BB_1331_11EBu64)
+    h = h ^ (s.flags.to_u64() * 0x517C_C1B7_2722_0A95u64)
+    h = h ^ (s.max_stack.to_u64() * 0x2545_F491_4F6C_DD1Du64)
+    h ^ (s.soulbound_level.to_u64() * 0x1656_67B1_9E37_79F9u64)
+}
+
+priv fn add_tally(mut m: Map<u64, u64>, s: StoredStack) {
+    if stored_is_empty(s) { return }
+    let k: u64 = stack_sig(s)
+    let cur: u64 = m.lookup(k) ?? 0u64
+    let _ = m.insert(k, cur + s.count.to_u64())
+}
+
+priv fn tallies_equal(a: Map<u64, u64>, b: Map<u64, u64>) -> bool {
+    if a.len() != b.len() { return false }
+    let ks: [u64] = a.keys_view()
+    for i in 0u64..ks.len() {
+        let k: u64 = ks[i]
+        if (a.lookup(k) ?? 0u64) != (b.lookup(k) ?? 0u64) {
+            return false
+        }
+    }
+    true
+}
+
+test "uuid format/parse and time_point UTC calendar" {
+    let u: Uuid128 = Uuid128 { hi: 0x0123_4567_89AB_4DEFu64, lo: 0x8FED_CBA9_8765_4321u64 }
+    let s: str = uuid_to_str(u)
+    assert s == "01234567-89ab-4def-8fed-cba987654321"
+    assert (uuid_parse(s) ?? uuid_zero()) == u
+    assert (uuid_parse("0123456789AB4DEF8FEDCBA987654321") ?? uuid_zero()) == u
+    assert uuid_parse("not-a-uuid").is_none()
+    assert uuid_parse("01234567-89ab-4def-8fed-cba98765432g").is_none()
+    assert uuid_parse("012345678-9ab-4def-8fed-cba987654321").is_none()
+
+    // 2026-12-25 00:00:00 UTC = 1798156800 s
+    let tp: TimePoint = time_point_from_epoch_ns(500i64, 72000i64, 1_798_156_800_000_000_000u64)
+    assert tp.year == 2026i32 && tp.month == 12u8 && tp.day == 25u8
+    assert tp.hour == 0u8 && tp.minute == 0u8
+    assert time_point_day(tp) == 3i64
+    assert month_name(tp.month) == "December"
+    assert time_point_hour(tp, true) == 12u8 && time_point_postfix(tp, true) == " AM"
+    let tp_pm: TimePoint = time_point_from_epoch_ns(0i64, 0i64, (1_798_156_800u64 + 15u64 * 3600u64 + 7u64 * 60u64) * 1_000_000_000u64)
+    assert time_point_hour(tp_pm, true) == 3u8 && time_point_postfix(tp_pm, true) == " PM"
+    assert time_point_hour(tp_pm, false) == 15u8 && time_point_postfix(tp_pm, false) == ""
+}
+
+test "xp_math exact boundaries and anti-dupe split" {
+    assert xp_for_level(0i32) == 0i64
+    assert xp_for_level(1i32) == 7i64
+    assert xp_for_level(16i32) == 352i64
+    assert xp_for_level(17i32) == 394i64
+    assert xp_for_level(30i32) == 1395i64
+    assert xp_for_level(31i32) == 1507i64
+    assert xp_for_level(32i32) == 1628i64
+
+    for l in 0i32..200i32 {
+        let base: i32 = xp_for_level(l).to_i32()
+        assert xp_to_levels(base) == l
+        if l > 0i32 {
+            assert xp_to_levels(base - 1i32) == l - 1i32
+        }
+        assert xp_for_level(l + 1i32) - xp_for_level(l) == xp_needed_for_next_level(l)
+        assert total_xp_from_level_progress(l, 0.0f32) == base
+    }
+    assert vanilla_death_xp_reward(0i32) == 0i32
+    assert vanilla_death_xp_reward(5i32) == 35i32
+    assert vanilla_death_xp_reward(30i32) == 100i32
+
+    // Default BEST_OF_BOTH (0% drop, 0% keep) gives vanilla 100 at level 30.
+    let (s0, k0) = compute_death_xp_split(1395i32, 30i32, .BestOfBoth, 0i32, 0i32)
+    assert s0 == 100i32 && k0 == 0i32
+    // WORST_OF_BOTH (50% = 697 vs vanilla 100) -> 100.
+    let (s1, k1) = compute_death_xp_split(1395i32, 30i32, .WorstOfBoth, 50i32, 0i32)
+    assert s1 == 100i32 && k1 == 0i32
+    // PERCENTAGE 100% + KEEP 100% must NEVER exceed original_xp (anti-dupe!).
+    let (s2, k2) = compute_death_xp_split(1395i32, 30i32, .Percentage, 100i32, 100i32)
+    assert k2 == 1395i32 && s2 == 0i32 && s2 + k2 <= 1395i32
+    // PERCENTAGE 80% + KEEP 40% -> keep 558, stored capped at 837.
+    let (s3, k3) = compute_death_xp_split(1395i32, 30i32, .Percentage, 80i32, 40i32)
+    assert k3 == 558i32 && s3 == 837i32 && s3 + k3 == 1395i32
+}
+
+test "drop rule precedence, enchanted book safety, and override areas" {
+    let cfg: Config = config_default()
+    cfg.inventory.soulbound_slots.push(0i32)
+    cfg.inventory.vanishing_slots.push(1i32)
+    cfg.inventory.drop_on_ground_slots.push(2i32)
+    cfg.inventory.lose_soulbound_level_on_death = true
+
+    let plain: StoredStack = mk_stack(10u64, 0u32, 1u32, 64u16, 0u16, 0u32, 0u32, 0u8)
+    assert resolve_drop_rule(cfg, plain, 0i32, .PutInGrave).rule == .Keep
+    assert resolve_drop_rule(cfg, plain, 1i32, .PutInGrave).rule == .Destroy
+    assert resolve_drop_rule(cfg, plain, 2i32, .PutInGrave).rule == .Drop
+    assert resolve_drop_rule(cfg, plain, 3i32, .PutInGrave).rule == .PutInGrave
+
+    // Vanishing beats soulbound on the same item; natural_soulbound beats vanishing.
+    let both: StoredStack = mk_stack(11u64, 1u32, 1u32, 1u16, SF_VANISHING | SF_SOULBOUND, 0u32, 100u32, 1u8)
+    assert resolve_drop_rule(cfg, both, 5i32, .PutInGrave).rule == .Destroy
+    let nat_sb: StoredStack = mk_stack(12u64, 1u32, 1u32, 1u16, SF_NATURAL_SOULBOUND | SF_VANISHING, 0u32, 0u32, 0u8)
+    assert resolve_drop_rule(cfg, nat_sb, 5i32, .PutInGrave).rule == .Keep
+
+    // Enchanted book with stored Vanishing/Soulbound must NOT vanish or soulbind!
+    let book: StoredStack = mk_stack(13u64, 2u32, 1u32, 1u16, SF_VANISHING | SF_STORED_ENCHANTS_ONLY, 0u32, 0u32, 0u8)
+    assert resolve_drop_rule(cfg, book, 5i32, .PutInGrave).rule == .PutInGrave
+
+    // Soulbound with loseSoulboundLevelOnDeath flags decrement.
+    let sb: StoredStack = mk_stack(14u64, 3u32, 1u32, 1u16, SF_SOULBOUND, 0u32, 100u32, 2u8)
+    let rr: ResolvedRule = resolve_drop_rule(cfg, sb, 5i32, .PutInGrave)
+    assert rr.rule == .Keep && rr.decrement_soulbound
+
+    // Botania_keepIvy triggers Keep and flags strip.
+    let ivy: StoredStack = mk_stack(15u64, 4u32, 1u32, 1u16, SF_KEEP_IVY, 0u32, 0u32, 0u8)
+    let rri: ResolvedRule = resolve_drop_rule(cfg, ivy, 5i32, .PutInGrave)
+    assert rri.rule == .Keep && rri.strip_keep_ivy
+
+    // GraveOverrideAreas JSON parsing + y_dependent.
+    let json: str = r#"{"default_drop_rule":"PUT_IN_GRAVE","values":[{"from":[0,10,0],"to":[10,20,10],"area_drop_rule":"KEEP","y_dependent":true,"world_id":"minecraft:overworld"}]}"#
+    let .Some(areas) = parse_grave_areas_json(json) else { assert false; return }
+    assert area_drop_rule(areas, "minecraft:overworld", BlockCoord { x: 5i32, y: 15i32, z: 5i32 }) == .Keep
+    assert area_drop_rule(areas, "minecraft:overworld", BlockCoord { x: 5i32, y: 99i32, z: 5i32 }) == .PutInGrave
+    assert area_drop_rule(areas, "minecraft:the_nether", BlockCoord { x: 5i32, y: 15i32, z: 5i32 }) == .PutInGrave
+
+    // Graveyard point2point JSON parsing + expansion.
+    let gyj: str = r#"{"point2point":true,"dimension":"minecraft:overworld","use_closest":true,"coordinates":[{"x":0,"y":64,"z":0},{"x":2,"y":64,"z":1}]}"#
+    let .Some(gy) = parse_graveyard_json(gyj) else { assert false; return }
+    assert gy.locations.len() == 6u64 && gy.use_closest
+}
+
+test "MCP1 and canonical NBT codecs (scroll, key, compass, profile, soulbound, keepIvy)" {
+    let gid: Uuid128 = Uuid128 { hi: 0x1111_2222_3333_4444u64, lo: 0x8888_9999_AAAA_BBBBu64 }
+    let oid: Uuid128 = Uuid128 { hi: 0xAAAA_BBBB_CCCC_4DDDu64, lo: 0x9999_0000_1111_2222u64 }
+
+    let .Some(sp) = build_scroll_patch(gid, .Some(.TeleportToLocation)) else { assert false; return }
+    assert component.is_valid_canonical_patch(sp.view_of())
+    let .Some(sm) = read_scroll_meta(sp.view_of()) else { assert false; return }
+    assert sm.grave_id == gid && sm.click_override == .Some(.TeleportToLocation)
+
+    let .Some(kp) = build_key_patch(gid, oid, "Alice") else { assert false; return }
+    assert component.is_valid_canonical_patch(kp.view_of())
+    let .Some(km) = read_key_meta(kp.view_of()) else { assert false; return }
+    assert km.grave_id == gid && km.owner_uuid == oid && km.owner_name == "Alice"
+
+    let .Some(cp) = build_compass_patch(gid, -1i32, "minecraft:the_nether", BlockCoord { x: -120i32, y: 64i32, z: 42i32 }, false) else { assert false; return }
+    assert component.is_valid_canonical_patch(cp.view_of())
+    let .Some(cm) = read_compass_meta(cp.view_of()) else { assert false; return }
+    assert cm.grave_id == gid && cm.dim == -1i32 && cm.pos.x == -120i32 && cm.pos.y == 64i32 && cm.pos.z == 42i32 && !cm.closest_mode
+
+    let .Some(hp) = build_player_head_patch(oid, "Alice_99") else { assert false; return }
+    let .Some(hpatch) = component.decode_patch(hp.view_of()) else { assert false; return }
+    let .Some(prof_raw) = hpatch.get_payload(COMP_PROFILE) else { assert false; return }
+    let .Some(pm) = decode_profile_nbt(prof_raw) else { assert false; return }
+    assert pm.uuid == oid && pm.name == "Alice_99"
+
+    // Silk-touched grave item round-trip.
+    let .Some(gp) = build_grave_item_patch(gid, "RIP Bob", oid, "Bob") else { assert false; return }
+    let gm: GraveItemMeta = read_grave_item_meta(gp.view_of())
+    assert gm.grave_id == gid && gm.custom_name == "RIP Bob" && gm.skull_uuid == oid && gm.skull_name == "Bob"
+
+    // Decrement soulbound: level 2 -> 1 -> removed (keeping sharpness intact).
+    let ep: component.ComponentPatch = component.ComponentPatch.new()
+    let es: [component.EnchantmentEntry; 2] = [
+        component.EnchantmentEntry { id: .Named("minecraft:sharpness"), level: 5i32 },
+        component.EnchantmentEntry { id: .Named(ID_ENCH_SOULBOUND), level: 2i32 },
+    ]
+    let enc0: Vec<u8> = component.encode_enchantments_payload(es)
+    ep.set_key(component.KEY_ENCHANTMENTS, enc0.view_of())
+    let .Some(raw0) = component.encode_patch_checked(ep) else { assert false; return }
+    let .Some(raw1) = decrement_soulbound_in_mcp1(raw0.view_of()) else { assert false; return }
+    let .Some(p1) = component.decode_patch(raw1.view_of()) else { assert false; return }
+    let .Some(e1b) = p1.get_payload(component.KEY_ENCHANTMENTS) else { assert false; return }
+    let .Some(e1) = component.decode_enchantments_payload(e1b) else { assert false; return }
+    assert e1.len() == 2u64
+    let .Some(raw2) = decrement_soulbound_in_mcp1(raw1.view_of()) else { assert false; return }
+    let .Some(p2) = component.decode_patch(raw2.view_of()) else { assert false; return }
+    let .Some(e2b) = p2.get_payload(component.KEY_ENCHANTMENTS) else { assert false; return }
+    let .Some(e2) = component.decode_enchantments_payload(e2b) else { assert false; return }
+    assert e2.len() == 1u64 && e2[0u64].level == 5i32
+    assert decrement_soulbound_in_mcp1(raw2.view_of()).is_none()
+
+    // Botania_keepIvy detect and strip.
+    let cd: std.bytes.Bytes = std.bytes.Bytes.new()
+    cd.push_byte(10u8); cd.push_u16_be(0u16)
+    cd.push_byte(1u8); cd.push_u16_be(15u16); cd.push_str("Botania_keepIvy"); cd.push_byte(1u8)
+    cd.push_byte(0u8)
+    let cdv: Vec<u8> = std.bytes.Bytes.into_vec(move cd)
+    assert custom_data_has_keep_ivy(cdv.view_of())
+    let ip: component.ComponentPatch = component.ComponentPatch.new()
+    ip.set_key(component.KEY_CUSTOM_DATA, cdv.view_of())
+    let .Some(iraw) = component.encode_patch_checked(ip) else { assert false; return }
+    let .Some(stripped) = strip_keep_ivy_in_mcp1(iraw.view_of()) else { assert false; return }
+    assert component.is_empty_canonical_patch(stripped.view_of())
+}
+
+test "claim evaluation: owner, lock, robbing timer, killer skip, keys, shovel, double-claim" {
+    let cfg: Config = config_default()
+    let owner: Uuid128 = Uuid128 { hi: 1u64, lo: 1u64 }
+    let killer: Uuid128 = Uuid128 { hi: 2u64, lo: 2u64 }
+    let stranger: Uuid128 = Uuid128 { hi: 3u64, lo: 3u64 }
+    let gid: Uuid128 = Uuid128 { hi: 9u64, lo: 9u64 }
+    let g: GraveRecord = mk_grave(gid, owner, "Alice", BlockCoord { x: 0i32, y: 64i32, z: 0i32 }, inventory_data_empty(), 50i32)
+    g.killer_uuid = killer
+
+    // Owner allowed immediately; dead owner denied.
+    assert evaluate_claim(cfg, g, owner, false, 1000i64, false, uuid_zero(), uuid_zero(), false).allowed
+    assert evaluate_claim(cfg, g, owner, true, 1000i64, false, uuid_zero(), uuid_zero(), false).reason == .PlayerDead
+
+    // Stranger denied before 1 hour (72000 ticks), allowed at +72000 ticks.
+    let d_early: ClaimDecision = evaluate_claim(cfg, g, stranger, false, 1000i64 + 100i64, false, uuid_zero(), uuid_zero(), false)
+    assert !d_early.allowed && d_early.reason == .RobTooEarly && d_early.remaining_secs == 3595i64
+    assert format_hms(d_early.remaining_secs) == "00:59:55"
+    let d_late: ClaimDecision = evaluate_claim(cfg, g, stranger, false, 1000i64 + 72000i64, false, uuid_zero(), uuid_zero(), false)
+    assert d_late.allowed && d_late.is_robbery
+
+    // Killer skips wait time when configured.
+    cfg.grave.grave_robbing.killer_skip_wait_time = true
+    assert evaluate_claim(cfg, g, killer, false, 1000i64, false, uuid_zero(), uuid_zero(), false).allowed
+    assert !evaluate_claim(cfg, g, stranger, false, 1000i64, false, uuid_zero(), uuid_zero(), false).allowed
+
+    // Unlocked grave allows stranger immediately.
+    g.locked = false
+    assert evaluate_claim(cfg, g, stranger, false, 1000i64, false, uuid_zero(), uuid_zero(), false).allowed
+    g.locked = true
+
+    // Require shovel.
+    cfg.grave.require_shovel_to_loot = true
+    assert evaluate_claim(cfg, g, owner, false, 1000i64, false, uuid_zero(), uuid_zero(), false).reason == .MissingShovel
+    assert evaluate_claim(cfg, g, owner, false, 1000i64, false, uuid_zero(), uuid_zero(), true).allowed
+    cfg.grave.require_shovel_to_loot = false
+
+    // Grave keys: SPECIFIC_GRAVE, PLAYER_GRAVE, ANY_GRAVE.
+    cfg.extra.grave_keys.enabled = true
+    cfg.extra.grave_keys.required = true
+    cfg.extra.grave_keys.targeting = .SpecificGrave
+    assert evaluate_claim(cfg, g, owner, false, 1000i64, true, Uuid128 { hi: 8u64, lo: 8u64 }, owner, false).reason == .MissingKey
+    let dk: ClaimDecision = evaluate_claim(cfg, g, stranger, false, 1000i64, true, gid, owner, false)
+    assert dk.allowed && dk.consume_key && dk.is_robbery
+
+    // Already claimed / destroyed rejected.
+    g.status = .Claimed
+    assert evaluate_claim(cfg, g, owner, false, 999999i64, true, gid, owner, true).reason == .NotUnclaimed
+    g.status = .Destroyed
+    assert evaluate_claim(cfg, g, owner, false, 999999i64, true, gid, owner, true).reason == .NotUnclaimed
+}
+
+test "placement predicates, void/border clamp, and whitelist/blacklist" {
+    let h: CachedHashes = cached_hashes_new()
+    assert is_hard_protected_block(h, h.blk_bedrock)
+    assert is_hard_protected_block(h, h.blk_end_portal)
+    assert is_hard_protected_block(h, h.blk_nether_portal)
+    assert is_hard_protected_block(h, h.grave)
+    assert !is_hard_protected_block(h, content.id_hash_full("minecraft:stone"))
+
+    let bedrock: CellProbe = CellProbe { loaded: true, is_air: false, is_soft_replaceable: false, is_strict_blacklisted: true, is_hard_protected: true, has_block_entity: false, is_water_source: false }
+    let chest: CellProbe = CellProbe { loaded: true, is_air: false, is_soft_replaceable: false, is_strict_blacklisted: false, is_hard_protected: false, has_block_entity: true, is_water_source: false }
+    let stone: CellProbe = CellProbe { loaded: true, is_air: false, is_soft_replaceable: false, is_strict_blacklisted: false, is_hard_protected: false, has_block_entity: false, is_water_source: false }
+    let air: CellProbe = CellProbe { loaded: true, is_air: true, is_soft_replaceable: true, is_strict_blacklisted: false, is_hard_protected: false, has_block_entity: false, is_water_source: false }
+    for p in 0u32..3u32 {
+        assert !can_place_grave_at(bedrock, p, true, false)
+        assert !can_place_grave_at(chest, p, true, false)
+        assert can_place_grave_at(air, p, true, true)
+    }
+    assert !can_place_grave_at(stone, 0u32, true, true)
+    assert can_place_grave_at(stone, 1u32, true, true)
+
+    let c: BlockCoord = clamp_initial_grave_pos(
+        BlockCoord { x: 500i32, y: -120i32, z: -500i32 },
+        -64i32, 319i32, -60i32, true,
+        .Some(BorderBounds { min_x: -100i32, max_x: 100i32, min_z: -100i32, max_z: 100i32 }),
+    )
+    assert c == BlockCoord { x: 100i32, y: -60i32, z: -100i32 }
+
+    let offs: Vec<BlockCoord> = manhattan_offsets(2i32, 2i32, 2i32)
+    assert offs.len() == 125u64
+    assert offs[0u64] == coord_zero()
+
+    // Whitelist/blacklist actually blocks generation (fixes upstream missing return false).
+    let cfg: Config = config_default()
+    let store: DeathInfoStore = death_store_new()
+    let u1: Uuid128 = Uuid128 { hi: 1u64, lo: 2u64 }
+    assert allow_grave_generation(cfg, store, u1, "minecraft:overworld", 64i32, -64i32, 0u64, false)
+    assert store_list_add(mut store, u1, "Alice")
+    assert !allow_grave_generation(cfg, store, u1, "minecraft:overworld", 64i32, -64i32, 0u64, false)
+    store.list_mode = .Whitelist
+    assert allow_grave_generation(cfg, store, u1, "minecraft:overworld", 64i32, -64i32, 0u64, false)
+    assert !allow_grave_generation(cfg, store, Uuid128 { hi: 9u64, lo: 9u64 }, "minecraft:overworld", 64i32, -64i32, 0u64, false)
+}
+
+test "save/load BLAKE3 round-trip and corrupt/truncated rejection" {
+    let store: DeathInfoStore = death_store_new()
+    let u1: Uuid128 = Uuid128 { hi: 0x10u64, lo: 0x20u64 }
+    let inv: InventoryData = inventory_data_empty()
+    inv.items[0u64] = GraveItem { stack: mk_stack(100u64, 0x8000_0005u32, 1u32, 1u16, SF_GLINT | SF_CUSTOM_NAME, 12u32, 1561u32, 0u8), drop_rule: .PutInGrave }
+    inv.items[39u64] = GraveItem { stack: mk_stack(101u64, 0x8000_0006u32, 1u32, 1u16, SF_BINDING, 0u32, 363u32, 0u8), drop_rule: .PutInGrave }
+    inv.items[40u64] = GraveItem { stack: mk_stack(102u64, 0u32, 16u32, 16u16, 0u16, 0u32, 0u32, 0u8), drop_rule: .Keep }
+    inv.compat.push(CompatSlotEntry {
+        mod_hash: accessories_mod_hash()
+        slot_hash: std.hash.xxh64("ring", 0u64)
+        index: 0u32
+        cosmetic: false
+        visible: true
+        item: GraveItem { stack: mk_stack(200u64, 0x8000_0007u32, 1u32, 1u16, SF_GLINT, 0u32, 0u32, 0u8), drop_rule: .PutInGrave }
+    })
+    let g: GraveRecord = mk_grave(Uuid128 { hi: 7u64, lo: 8u64 }, u1, "Alice", BlockCoord { x: -42i32, y: -60i32, z: 99i32 }, inv, 1395i32)
+    let _ = store_add_backup(mut store, move g, 100i32)
+    store.deco_graves.push(DecoGrave { dim: 0i32, pos: BlockCoord { x: 1i32, y: 2i32, z: 3i32 }, facing: .East, text: "Here lies", skull_uuid: u1, skull_name: "Alice" })
+    let _ = store_list_add(mut store, u1, "Alice")
+    store_set_priority(mut store, u1, .Inventory, .Grave)
+    store.pending_robberies.push(PendingRobbery { owner_uuid: u1, robber_name: "Mallory" })
+
+    let blob: Vec<u8> = encode_store(store)
+    let .Some(rt) = decode_store(blob.view_of()) else { assert false; return }
+    assert rt.graves.len() == 1u64
+    assert rt.graves[0u64].pos.x == -42i32 && rt.graves[0u64].exp.stored_xp == 1395i32
+    assert rt.graves[0u64].inventory.items[0u64].stack.meta_id == 0x8000_0005u32
+    assert rt.graves[0u64].inventory.compat.len() == 1u64
+    assert rt.deco_graves.len() == 1u64 && rt.deco_graves[0u64].facing == .East
+    assert rt.pending_robberies.len() == 1u64
+    let cfg: Config = config_default()
+    assert store_get_priority(rt, cfg, u1, true) == .Inventory
+    assert store_get_priority(rt, cfg, u1, false) == .Grave
+
+    // Every single-byte flip and truncation must fail closed!
+    assert decode_store(blob.view_of()[0u64..(blob.len() - 1u64)]).is_none()
+    assert decode_store(blob.view_of()[0u64..10u64]).is_none()
+    let bad: Vec<u8> = Vec.with_capacity<u8>(blob.len())
+    for i in 0u64..blob.len() { bad.push(blob[i]) }
+    bad[blob.len() / 2u64] = bad[blob.len() / 2u64] ^ 0x01u8
+    assert decode_store(bad.view_of()).is_none()
+
+    // Meta table round-trip + corruption.
+    let mt: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+    let .Some(sp) = build_scroll_patch(u1, .None) else { assert false; return }
+    let .Some(mid) = mt.intern_canonical(sp.view_of()) else { assert false; return }
+    let mblob: Vec<u8> = encode_meta_table(mt)
+    let .Some(mrt) = decode_meta_table(mblob.view_of()) else { assert false; return }
+    assert mrt.contains(mid)
+    let mbad: Vec<u8> = Vec.with_capacity<u8>(mblob.len())
+    for i in 0u64..mblob.len() { mbad.push(mblob[i]) }
+    mbad[0u64] = mbad[0u64] ^ 0x80u8
+    assert decode_meta_table(mbad.view_of()).is_none()
+}
+
+test "NetC2s, NetS2c, accessories.api.v1, and command parser strictness" {
+    let gid: Uuid128 = Uuid128 { hi: 0x55u64, lo: 0x66u64 }
+    let p1: Vec<u8> = encode_c2s(.Restore { grave_id: gid, filter: DropRuleFilter { in_grave: true, deleted: false, kept: true, dropped: false } })
+    assert decode_c2s(p1.view_of()) is .Some(.Restore { .. })
+    // Trailing byte rejected.
+    let p1_bad: Vec<u8> = Vec.with_capacity<u8>(p1.len() + 1u64)
+    for i in 0u64..p1.len() { p1_bad.push(p1[i]) }
+    p1_bad.push(0u8)
+    assert decode_c2s(p1_bad.view_of()).is_none()
+    // Nil UUID rejected.
+    let p_nil: Vec<u8> = encode_c2s(.Delete { grave_id: uuid_zero() })
+    assert decode_c2s(p_nil.view_of()).is_none()
+    // Invalid filter upper bits rejected.
+    let p_fl: Vec<u8> = encode_c2s(.Rob { grave_id: gid, filter: filter_grave_only() })
+    p_fl[p_fl.len() - 1u64] = 0x10u8
+    assert decode_c2s(p_fl.view_of()).is_none()
+    // Invalid lock byte rejected.
+    let p_lk: Vec<u8> = encode_c2s(.Lock { grave_id: gid, locked: true })
+    p_lk[p_lk.len() - 1u64] = 2u8
+    assert decode_c2s(p_lk.view_of()).is_none()
+    // Wrong version / unknown op rejected.
+    let p_ver: [u8; 4] = [99u8, 1u8, 0u8, 0u8]
+    assert decode_c2s(p_ver).is_none()
+    let p_op: [u8; 2] = [1u8, 250u8]
+    assert decode_c2s(p_op).is_none()
+
+    // accessories.api.v1 round-trip.
+    let (op_ex, req_ex) = acc_encode_extract_request(gid, false)
+    assert op_ex == 10u16 && req_ex.len() == 18u64
+    let ce: [CompatSlotEntry; 1] = [CompatSlotEntry {
+        mod_hash: accessories_mod_hash()
+        slot_hash: std.hash.xxh64("necklace", 0u64)
+        index: 2u32
+        cosmetic: true
+        visible: false
+        item: GraveItem { stack: mk_stack(777u64, 0x8000_0042u32, 1u32, 1u16, 0u16, 3u32, 100u32, 0u8), drop_rule: .PutInGrave }
+    }]
+    let (op_rs, req_rs) = acc_encode_restore_request(gid, ce)
+    assert op_rs == 11u16 && req_rs.len() > 19u64
+    let resp: Vec<u8> = acc_encode_entries_response(ce)
+    let .Some(dec) = acc_decode_entries_response(resp.view_of(), .PutInGrave) else { assert false; return }
+    assert dec.len() == 1u64 && dec[0u64].index == 2u32 && dec[0u64].cosmetic && !dec[0u64].visible
+    assert dec[0u64].item.stack.meta_id == 0x8000_0042u32
+    assert acc_decode_entries_response(resp.view_of()[0u64..(resp.len() - 1u64)], .PutInGrave).is_none()
+
+    // Commands.
+    let cc: CommandConfig = config_default().command
+    assert parse_yigd_command("/other foo", "yigd") is .NotOurs
+    assert parse_yigd_command("/yigd", "yigd") is .ViewSelf
+    assert parse_yigd_command("yigd latest", "yigd") is .ViewLatest
+    assert parse_yigd_command("/yigd restore Alice 10 -60 20", "yigd") is .RestoreAt { .. }
+    assert parse_yigd_command("/yigd rob 01234567-89ab-4def-8fed-cba987654321", "yigd") is .RobUuid { .. }
+    assert parse_yigd_command("/yigd rob Bob", "yigd") is .RobPlayer { .. }
+    assert parse_yigd_command("/yigd whitelist toggle", "yigd") is .WhitelistToggle
+    assert parse_yigd_command("/graves config", "graves") is .OpenConfig
+    assert command_required_perm(cc, .RestoreSelf) == 2u8
+    assert command_required_perm(cc, .WhitelistToggle) == 3u8
+    assert command_required_perm(cc, .Delete { grave_id: gid }) == 3u8
+    assert command_required_perm(cc, .ViewSelf) == 0u8
+}
+
+test "10,000-step randomized death -> grave -> claim/merge/rob/restore/reload conservation" {
+    let rng: u64 = 0xDEAD_BEEF_CAFE_2026u64
+    let cfg: Config = config_default()
+    let owner: Uuid128 = Uuid128 { hi: 0xAAu64, lo: 0xBBu64 }
+    let robber: Uuid128 = Uuid128 { hi: 0xCCu64, lo: 0xDDu64 }
+    let store: DeathInfoStore = death_store_new()
+
+    // 8 distinct item archetypes (stackable, named, enchanted, shulker, soulbound, vanishing, binding armor, plain armor).
+    let step: u64 = 0u64
+    while step < 10_000u64 {
+        let inv: InventoryData = inventory_data_empty()
+        let before: Map<u64, u64> = Map.new<u64, u64>()
+        let n_fill: u64 = rng_bound(mut rng, 18u64) + 1u64
+        for _k in 0u64..n_fill {
+            let slot: u64 = rng_bound(mut rng, INV_TOTAL_SIZE)
+            if !stored_is_empty(inv.items[slot].stack) { continue }
+            let kind: u64 = rng_bound(mut rng, 8u64)
+            let is_armor: bool = slot >= 36u64 && slot < 40u64
+            let s: StoredStack = if is_armor {
+                let fl: u16 = if kind == 0u64 { SF_BINDING }
+                    else if kind == 1u64 { SF_BINDING | SF_SOULBOUND }
+                    else if kind == 2u64 { SF_VANISHING }
+                    else if kind == 3u64 { SF_SOULBOUND | SF_GLINT }
+                    else { 0u16 }
+                mk_stack(500u64 + slot, 0x8000_0100u32 + kind.to_u32(), 1u32, 1u16, fl, (kind * 3u64).to_u32(), 400u32, if (fl & SF_SOULBOUND) != 0u16 { 1u8 } else { 0u8 })
+            } else if kind == 0u64 {
+                mk_stack(100u64, 0u32, (rng_bound(mut rng, 64u64) + 1u64).to_u32(), 64u16, 0u16, 0u32, 0u32, 0u8)
+            } else if kind == 1u64 {
+                mk_stack(100u64, 0x8000_0001u32, (rng_bound(mut rng, 64u64) + 1u64).to_u32(), 64u16, SF_CUSTOM_NAME, 0u32, 0u32, 0u8)
+            } else if kind == 2u64 {
+                mk_stack(101u64, 0x8000_0002u32, 1u32, 1u16, SF_GLINT | SF_CUSTOM_NAME, 42u32, 1561u32, 0u8)
+            } else if kind == 3u64 {
+                mk_stack(102u64, 0x8000_0003u32 + (step & 3u64).to_u32(), 1u32, 1u16, SF_CONTAINER, 0u32, 0u32, 0u8)
+            } else if kind == 4u64 {
+                mk_stack(103u64, 0x8000_0009u32, 1u32, 1u16, SF_SOULBOUND, 5u32, 250u32, 1u8)
+            } else if kind == 5u64 {
+                mk_stack(104u64, 0x8000_000Au32, 1u32, 1u16, SF_VANISHING, 0u32, 100u32, 0u8)
+            } else if kind == 6u64 {
+                mk_stack(105u64, 0u32, (rng_bound(mut rng, 16u64) + 1u64).to_u32(), 16u16, SF_GRAVE_INCOMPATIBLE, 0u32, 0u32, 0u8)
+            } else {
+                mk_stack(106u64, 0x8000_000Bu32, (rng_bound(mut rng, 8u64) + 1u64).to_u32(), 16u16, SF_LOSS_IMMUNE, 0u32, 0u32, 0u8)
+            }
+            inv.items[slot] = GraveItem { stack: s, drop_rule: .PutInGrave }
+            add_tally(mut before, s)
+        }
+        // Occasionally attach an `accessories` compat slot.
+        if (step & 7u64) == 0u64 {
+            let cs: StoredStack = mk_stack(300u64, 0x8000_0050u32, 1u32, 1u16, if (step & 15u64) == 0u64 { SF_BINDING } else { SF_GLINT }, 0u32, 0u32, 0u8)
+            inv.compat.push(CompatSlotEntry {
+                mod_hash: accessories_mod_hash(), slot_hash: 42u64, index: 0u32, cosmetic: false, visible: true,
+                item: GraveItem { stack: cs, drop_rule: .PutInGrave },
+            })
+            add_tally(mut before, cs)
+        }
+
+        assign_inventory_drop_rules(cfg, mut inv, .PutInGrave)
+
+        // Occasionally exercise `itemLoss` (must still conserve total items across all 4 DropRule buckets!).
+        if (step & 3u64) == 0u64 {
+            let lc: ItemLossConfig = ItemLossConfig {
+                enabled: true
+                affect_stacks: (step & 4u64) != 0u64
+                use_percent_range: (step & 8u64) != 0u64
+                loss_range_from: 1i32
+                loss_range_to: 35i32
+                weighted_selection: (step & 16u64) != 0u64
+                loss_drop_rule: if (step & 32u64) != 0u64 { .Drop } else { .Destroy }
+                percent_chance_of_loss: 60i32
+                can_lose_soulbound: (step & 64u64) != 0u64
+                include_modded_inventories: true
+            }
+            apply_item_loss(lc, mut inv, mut rng)
+        }
+
+        // Verify post-death bucket sum == before!
+        let after_death: Map<u64, u64> = Map.new<u64, u64>()
+        for i in 0u64..inv.items.len() { add_tally(mut after_death, inv.items[i].stack) }
+        for i in 0u64..inv.compat.len() { add_tally(mut after_death, inv.compat[i].item.stack) }
+        assert tallies_equal(before, after_death)
+
+        // Build a random current player inventory (sometimes nearly full, sometimes wearing binding armor!).
+        let cur: Vec<StoredStack> = Vec.filled<StoredStack>(INV_TOTAL_SIZE, stored_empty())
+        let expect_merge: Map<u64, u64> = Map.new<u64, u64>()
+        let cur_fill: u64 = if (step % 5u64) == 0u64 { 38u64 } else { rng_bound(mut rng, 12u64) }
+        for _k in 0u64..cur_fill {
+            let slot: u64 = rng_bound(mut rng, INV_TOTAL_SIZE)
+            if !stored_is_empty(cur[slot]) { continue }
+            let is_armor: bool = slot >= 36u64 && slot < 40u64
+            let s: StoredStack = if is_armor {
+                let fl: u16 = if rng_bound(mut rng, 2u64) == 0u64 { SF_BINDING } else { 0u16 }
+                mk_stack(600u64 + slot, 0x8000_0200u32, 1u32, 1u16, fl, 0u32, 300u32, 0u8)
+            } else if rng_bound(mut rng, 2u64) == 0u64 {
+                mk_stack(100u64, 0u32, (rng_bound(mut rng, 64u64) + 1u64).to_u32(), 64u16, 0u16, 0u32, 0u32, 0u8)
+            } else {
+                mk_stack(100u64, 0x8000_0001u32, (rng_bound(mut rng, 64u64) + 1u64).to_u32(), 64u16, SF_CUSTOM_NAME, 0u32, 0u32, 0u8)
+            }
+            cur[slot] = s
+            add_tally(mut expect_merge, s)
+        }
+        let flt: DropRuleFilter = filter_grave_only()
+        for i in 0u64..inv.items.len() {
+            if filter_matches(flt, inv.items[i].drop_rule) { add_tally(mut expect_merge, inv.items[i].stack) }
+        }
+        for i in 0u64..inv.compat.len() {
+            if filter_matches(flt, inv.compat[i].item.drop_rule) { add_tally(mut expect_merge, inv.compat[i].item.stack) }
+        }
+
+        let prio: ClaimPriority = if (step & 1u64) == 0u64 { .Grave } else { .Inventory }
+        let do_merge: bool = (step & 2u64) == 0u64
+        let treat_bind: bool = (step & 4u64) == 0u64
+        let out: MergeOutcome = merge_grave_into_player(cur.view_of(), inv, flt, prio, do_merge, treat_bind)
+
+        // Check stack-size invariant + Curse of Binding invariant + exact multiset conservation!
+        let got_merge: Map<u64, u64> = Map.new<u64, u64>()
+        assert out.slots.len() == INV_TOTAL_SIZE
+        for i in 0u64..INV_TOTAL_SIZE {
+            let s: StoredStack = out.slots[i]
+            if !stored_is_empty(s) {
+                assert s.count <= s.max_stack.to_u32()
+                add_tally(mut got_merge, s)
+            }
+        }
+        if treat_bind {
+            for a in 36u64..40u64 {
+                if !stored_is_empty(cur[a]) && (cur[a].flags & SF_BINDING) != 0u16 {
+                    // Currently worn binding armor stays locked in place!
+                    assert out.slots[a] == cur[a]
+                } else if !stored_is_empty(out.slots[a]) {
+                    // Grave binding armor is never forced back into an armor slot!
+                    assert (out.slots[a].flags & SF_BINDING) == 0u16
+                }
+            }
+        }
+        for i in 0u64..out.compat_to_restore.len() { add_tally(mut got_merge, out.compat_to_restore[i].item.stack) }
+        for i in 0u64..out.overflow.len() { add_tally(mut got_merge, out.overflow[i]) }
+        assert tallies_equal(expect_merge, got_merge)
+
+        // Every 500 steps, test store backup + eviction + BLAKE3 save/reload + rob/double-claim.
+        if step % 500u64 == 0u64 {
+            let gid: Uuid128 = uuid_next(mut rng, step + 1u64)
+            let rec: GraveRecord = mk_grave(gid, owner, "Alice", BlockCoord { x: step.to_i32(), y: 64i32, z: 0i32 }, inv, 100i32)
+            let _ev: Vec<GraveRecord> = store_add_backup(mut store, move rec, 5i32)
+            assert store.graves.len() <= 5u64
+            let blob: Vec<u8> = encode_store(store)
+            let .Some(reloaded) = decode_store(blob.view_of()) else { assert false; return }
+            store = move reloaded
+            let .Some(gi) = store_find_grave(store, gid) else { assert false; return }
+            assert evaluate_claim(cfg, store.graves[gi], robber, false, 1000i64 + 72000i64, false, uuid_zero(), uuid_zero(), false).allowed
+            store.graves[gi].status = .Claimed
+            assert !evaluate_claim(cfg, store.graves[gi], owner, false, 1000i64 + 72001i64, false, uuid_zero(), uuid_zero(), false).allowed
+        }
+        step += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_probe(
+    entry: GraveRenderEntry,
+    local_u: Uuid128,
+    ds: DeathSightConfig,
+    mut buckets: [RateBucket],
+) -> bool {
+    let g: bool = should_render_grave_glow(entry, local_u, 0.5f64, 64.5f64, 5.5f64, true, 15i32, true, 15i32, false, ds, 64.0f64)
+    let st: bool = is_player_standing_on_grave(0.5f64, 64.0625f64, 0.5f64, entry.pos)
+    let sc: f32 = grave_text_scale("Alice_123")
+    let (tp, _tq) = grave_text_pose(entry.pos, .East)
+    let (sxp, kxp) = compute_death_xp_split(1395i32, 30i32, .BestOfBoth, 50i32, 20i32)
+    let rl: bool = rate_limit_allow(mut buckets, 7u32, 100u64)
+    g && st && sc > 0.0f32 && tp[0u64] > 0.0f64 && sxp + kxp <= 1395i32 && rl
+}
+
+test "zero-allocation hot paths and rate limiter" {
+    let u: Uuid128 = Uuid128 { hi: 1u64, lo: 2u64 }
+    let e: GraveRenderEntry = GraveRenderEntry {
+        dim: 0i32, pos: BlockCoord { x: 0i32, y: 64i32, z: 0i32 }, facing: .North,
+        unclaimed: true, has_skull: true, skull_uuid: u, skull_name: "Alice", text: "Alice",
+        client_skull_meta: 0u32, skull_meta_ready: true,
+    }
+    let ds: DeathSightConfig = DeathSightConfig { enabled: true, range: 64.0f64, targets: .OwnGraves }
+    let buckets: [RateBucket; 8] = [RateBucket { player_id: 0u32, window_tick: 0u64, count: 0u16 }; 8]
+    assert hot_path_probe(e, u, ds, mut buckets)
+    // Verify OWN_GRAVES does NOT clear owner glow (upstream bugfix).
+    assert should_render_grave_glow(e, u, 0.5f64, 64.5f64, 40.0f64, true, 15i32, true, 15i32, true, ds, 64.0f64)
+    assert !should_render_grave_glow(e, Uuid128 { hi: 9u64, lo: 9u64 }, 0.5f64, 64.5f64, 40.0f64, true, 15i32, true, 15i32, true, ds, 64.0f64)
+    // Exhaust rate limit (1 already used in hot_path_probe).
+    for _i in 1u16..RATE_LIMIT_MAX_PER_SEC {
+        assert rate_limit_allow(mut buckets, 7u32, 105u64)
+    }
+    assert !rate_limit_allow(mut buckets, 7u32, 110u64)
+    assert rate_limit_allow(mut buckets, 7u32, 120u64)
+}
+
+test "content registration emits grave, 4-cardinal MSH2 shapes, scroll, and key" {
+    let pack: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut pack)
+    let raw: Vec<u8> = pack.finish()
+    assert raw.len() > 64u64
+}

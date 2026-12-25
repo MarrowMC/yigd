@@ -1,0 +1,596 @@
+namespace yigd
+
+// Canonical identifiers, constants, cached `xxh64` hashes, exact 4-cardinal
+// `MSH2` voxel shapes, and declarative `MCNT` content registration for `yigd`.
+
+/// Canonical Marrow mod identifier (`marrow.blood` `id`).
+pub const MOD_ID: str = "yigd"
+
+/// Canonical upstream Minecraft resource namespace (`assets/yigd`, `data/yigd`).
+pub const RES_NS: str = "yigd"
+
+/// Vanilla Minecraft namespace.
+pub const VANILLA_NS: str = "minecraft"
+
+/// Vanilla creative tab receiving `yigd:grave`, `yigd:death_scroll`, and `yigd:grave_key`.
+pub const TAB_FUNCTIONAL_BLOCKS: str = "functional_blocks"
+
+/// Block and block-item path for the grave (`yigd:grave`).
+pub const PATH_GRAVE: str = "grave"
+
+/// Item path for the Death Scroll (`yigd:death_scroll`).
+pub const PATH_DEATH_SCROLL: str = "death_scroll"
+
+/// Item path for the Grave Key (`yigd:grave_key`).
+pub const PATH_GRAVE_KEY: str = "grave_key"
+
+/// Full registry ID for `yigd:grave`.
+pub const ID_GRAVE: str = "yigd:grave"
+
+/// Full registry ID for `yigd:death_scroll`.
+pub const ID_DEATH_SCROLL: str = "yigd:death_scroll"
+
+/// Full registry ID for `yigd:grave_key`.
+pub const ID_GRAVE_KEY: str = "yigd:grave_key"
+
+/// Full registry ID for `minecraft:compass` (used for Grave Compass).
+pub const ID_COMPASS: str = "minecraft:compass"
+
+/// Full registry ID for `minecraft:recovery_compass`.
+pub const ID_RECOVERY_COMPASS: str = "minecraft:recovery_compass"
+
+/// Full registry ID for `minecraft:player_head`.
+pub const ID_PLAYER_HEAD: str = "minecraft:player_head"
+
+/// Full registry ID for `minecraft:enchanted_book`.
+pub const ID_ENCHANTED_BOOK: str = "minecraft:enchanted_book"
+
+/// Full registry ID for `minecraft:iron_shovel`.
+pub const ID_IRON_SHOVEL: str = "minecraft:iron_shovel"
+
+/// Full registry ID for `minecraft:barrier`.
+pub const ID_BARRIER: str = "minecraft:barrier"
+
+/// Full registry ID for `minecraft:ender_pearl`.
+pub const ID_ENDER_PEARL: str = "minecraft:ender_pearl"
+
+/// Full registry ID for `yigd:soulbound` enchantment.
+pub const ID_ENCH_SOULBOUND: str = "yigd:soulbound"
+
+/// Full registry ID for `yigd:death_sight` enchantment.
+pub const ID_ENCH_DEATH_SIGHT: str = "yigd:death_sight"
+
+/// Full registry ID for `minecraft:vanishing_curse` enchantment.
+pub const ID_ENCH_VANISHING: str = "minecraft:vanishing_curse"
+
+/// Full registry ID for `minecraft:binding_curse` enchantment.
+pub const ID_ENCH_BINDING: str = "minecraft:binding_curse"
+
+/// Full registry ID for `minecraft:silk_touch` enchantment.
+pub const ID_ENCH_SILK_TOUCH: str = "minecraft:silk_touch"
+
+/// Block tag: soft-replace whitelist (`#yigd:replace_soft_whitelist`).
+pub const TAG_REPLACE_SOFT_WHITELIST: str = "yigd:replace_soft_whitelist"
+
+/// Block tag: strict-keep blacklist (`#yigd:keep_strict_blacklist`).
+pub const TAG_KEEP_STRICT_BLACKLIST: str = "yigd:keep_strict_blacklist"
+
+/// Block tag: blocks that must not be restored when a grave is claimed (`#yigd:replace_grave_blacklist`).
+pub const TAG_REPLACE_GRAVE_BLACKLIST: str = "yigd:replace_grave_blacklist"
+
+/// Item tag: items always kept on death (`#yigd:natural_soulbound`).
+pub const TAG_NATURAL_SOULBOUND: str = "yigd:natural_soulbound"
+
+/// Item tag: items always destroyed on death (`#yigd:natural_vanishing`).
+pub const TAG_NATURAL_VANISHING: str = "yigd:natural_vanishing"
+
+/// Item tag: items exempt from `itemLoss` (`#yigd:loss_immune`).
+pub const TAG_LOSS_IMMUNE: str = "yigd:loss_immune"
+
+/// Item tag: items dropped on the ground instead of stored in a grave (`#yigd:grave_incompatible`).
+pub const TAG_GRAVE_INCOMPATIBLE: str = "yigd:grave_incompatible"
+
+/// Vanilla item tag for shovels (`#minecraft:shovels`).
+pub const TAG_SHOVELS: str = "minecraft:shovels"
+
+/// Enchantment tag `#yigd:soulbound` (queried when host publishes enchantment tags; see `GAP-YIGD-05`).
+pub const TAG_ENCH_SOULBOUND: str = "yigd:soulbound"
+
+/// Enchantment tag `#yigd:vanishing`.
+pub const TAG_ENCH_VANISHING: str = "yigd:vanishing"
+
+/// Enchantment tag `#yigd:death_sight`.
+pub const TAG_ENCH_DEATH_SIGHT: str = "yigd:death_sight"
+
+/// Vanilla `keep_inventory` gamerule ID in Minecraft `26.4.1`.
+pub const RULE_KEEP_INVENTORY: str = "minecraft:keep_inventory"
+
+/// `MCP1` mod component key storing a 16-byte grave UUID (`hi:u64 LE, lo:u64 LE`).
+pub const COMP_GRAVE_ID: str = "yigd:grave_id"
+
+/// `MCP1` mod component key storing a 16-byte owner UUID (`hi:u64 LE, lo:u64 LE`).
+pub const COMP_OWNER_UUID: str = "yigd:owner_uuid"
+
+/// `MCP1` mod component key storing an owner username (UTF-8).
+pub const COMP_OWNER_NAME: str = "yigd:owner_name"
+
+/// `MCP1` mod component key storing a Death Scroll click-function override (`0=default, 1=view, 2=restore, 3=teleport`).
+pub const COMP_CLICK_FN: str = "yigd:click_function"
+
+/// `MCP1` mod component key storing a Grave Compass target (`dim:i32, x:i32, y:i32, z:i32, mode:u8`).
+pub const COMP_GRAVE_LOCATION: str = "yigd:grave_location"
+
+/// Vanilla `MCP1` component key for `minecraft:lodestone_tracker`.
+pub const COMP_LODESTONE_TRACKER: str = "minecraft:lodestone_tracker"
+
+/// Vanilla `MCP1` component key for `minecraft:profile`.
+pub const COMP_PROFILE: str = "minecraft:profile"
+
+/// Vanilla `MCP1` component key for `minecraft:enchantment_glint_override`.
+pub const COMP_GLINT_OVERRIDE: str = "minecraft:enchantment_glint_override"
+
+/// C2S network channel name.
+pub const NET_CHANNEL_C2S: str = "yigd:c2s"
+
+/// S2C network channel name.
+pub const NET_CHANNEL_S2C: str = "yigd:s2c"
+
+/// World save blob key for checksummed `yigd` state (`"YIGDSAV1"`).
+pub const SAVE_KEY_MAIN: u64 = 0x5949_4744_5341_5631u64
+
+/// World save blob key for checksummed `yigd` `MCP1` component intern table (`"YIGDMET1"`).
+pub const SAVE_KEY_META: u64 = 0x5949_4744_4D45_5431u64
+
+/// Screen ID for `GraveOverviewScreen`.
+pub const SCREEN_OVERVIEW: u16 = 0x5947u16
+
+/// Screen ID for `GraveSelectionScreen`.
+pub const SCREEN_SELECTION: u16 = 0x5948u16
+
+/// Screen ID for `PlayerSelectionScreen`.
+pub const SCREEN_PLAYERS: u16 = 0x5949u16
+
+/// Screen ID for `ConfigScreen`.
+pub const SCREEN_CONFIG: u16 = 0x594Au16
+
+/// Decorative/claimed/`onBreak` grave hardness matching upstream `GraveBlock.getDestroyProgress` (`0.8`).
+/// Unclaimed graves with `!onBreak` are protected via `on_block_break` veto (`Core.cancel_event()`);
+/// dynamic `-1.0` client-side destroy progress is tracked in `GAP-YIGD-04`.
+pub const GRAVE_HARDNESS: f32 = 0.8f32
+
+/// Grave blast resistance matching upstream `BlockBehaviour.Properties.of().strength(-1.0f, 3600000.0f)`.
+pub const GRAVE_BLAST_RES: f32 = 3_600_000.0f32
+
+/// Map color approximating vanilla `MapColor.STONE` (`#707070`).
+pub const GRAVE_MAP_COLOR: u32 = 0x7070_70FFu32
+
+/// Vanilla `Direction.NORTH.get3DDataValue()`.
+pub const DIR_3D_NORTH: u16 = 2u16
+
+/// Vanilla `Direction.SOUTH.get3DDataValue()`.
+pub const DIR_3D_SOUTH: u16 = 3u16
+
+/// Vanilla `Direction.WEST.get3DDataValue()`.
+pub const DIR_3D_WEST: u16 = 4u16
+
+/// Vanilla `Direction.EAST.get3DDataValue()`.
+pub const DIR_3D_EAST: u16 = 5u16
+
+/// Vanilla player main inventory slot count (hotbar `0..9` + storage `9..36`).
+pub const INV_MAIN_SIZE: u64 = 36u64
+
+/// Vanilla player armor slot count (`36..40`: boots, leggings, chestplate, helmet).
+pub const INV_ARMOR_SIZE: u64 = 4u64
+
+/// Vanilla player offhand slot count (slot `40`).
+pub const INV_OFFHAND_SIZE: u64 = 1u64
+
+/// Total vanilla player inventory slots (`41`).
+pub const INV_TOTAL_SIZE: u64 = 41u64
+
+/// Helmet slot index in vanilla `Inventory` (`39`).
+pub const SLOT_HELMET: u16 = 39u16
+
+/// Offhand slot index in vanilla `Inventory` (`40`).
+pub const SLOT_OFFHAND: u16 = 40u16
+
+/// Reserved invalid `meta_id` sentinel.
+pub const META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+
+/// Sound event played when a grave spawns (vanilla stone place).
+pub const SND_GRAVE_PLACE: str = "minecraft:block.stone.place"
+
+/// Sound event played when a grave is claimed (vanilla item pickup).
+pub const SND_GRAVE_CLAIM: str = "minecraft:entity.item.pickup"
+
+/// Sound event played when a grave is claimed with XP (vanilla XP orb pickup).
+pub const SND_XP_PICKUP: str = "minecraft:entity.experience_orb.pickup"
+
+/// Sound event played when a grave is locked or unlocked (vanilla iron trapdoor close/open).
+pub const SND_GRAVE_LOCK: str = "minecraft:block.iron_trapdoor.close"
+
+/// Sound event played when a grave is unlocked.
+pub const SND_GRAVE_UNLOCK: str = "minecraft:block.iron_trapdoor.open"
+
+/// Sound event played when teleporting via Death Scroll.
+pub const SND_TELEPORT: str = "minecraft:entity.enderman.teleport"
+
+/// Sound event played when a decorative grave skull is placed.
+pub const SND_SKULL_PLACE: str = "minecraft:block.bone_block.place"
+
+/// Precomputed `xxh64` hashes used on hot server/client paths.
+@derive(Copy, Eq)
+pub struct CachedHashes {
+    /// `yigd:grave`.
+    pub grave: u64
+    /// `yigd:death_scroll`.
+    pub death_scroll: u64
+    /// `yigd:grave_key`.
+    pub grave_key: u64
+    /// `minecraft:compass`.
+    pub compass: u64
+    /// `minecraft:recovery_compass`.
+    pub recovery_compass: u64
+    /// `minecraft:player_head`.
+    pub player_head: u64
+    /// `minecraft:enchanted_book`.
+    pub enchanted_book: u64
+    /// `minecraft:iron_shovel`.
+    pub iron_shovel: u64
+    /// `minecraft:barrier`.
+    pub barrier: u64
+    /// `minecraft:ender_pearl`.
+    pub ender_pearl: u64
+    /// `yigd:soulbound`.
+    pub ench_soulbound: u64
+    /// `yigd:death_sight`.
+    pub ench_death_sight: u64
+    /// `minecraft:vanishing_curse`.
+    pub ench_vanishing: u64
+    /// `minecraft:binding_curse`.
+    pub ench_binding: u64
+    /// `minecraft:silk_touch`.
+    pub ench_silk_touch: u64
+    /// `#yigd:replace_soft_whitelist`.
+    pub tag_soft_whitelist: u64
+    /// `#yigd:keep_strict_blacklist`.
+    pub tag_strict_blacklist: u64
+    /// `#yigd:replace_grave_blacklist`.
+    pub tag_replace_grave_blacklist: u64
+    /// `#yigd:natural_soulbound`.
+    pub tag_natural_soulbound: u64
+    /// `#yigd:natural_vanishing`.
+    pub tag_natural_vanishing: u64
+    /// `#yigd:loss_immune`.
+    pub tag_loss_immune: u64
+    /// `#yigd:grave_incompatible`.
+    pub tag_grave_incompatible: u64
+    /// `#minecraft:shovels`.
+    pub tag_shovels: u64
+    /// `#yigd:soulbound`.
+    pub tag_ench_soulbound: u64
+    /// `#yigd:vanishing`.
+    pub tag_ench_vanishing: u64
+    /// `#yigd:death_sight`.
+    pub tag_ench_death_sight: u64
+    /// `minecraft:bedrock`.
+    pub blk_bedrock: u64
+    /// `minecraft:nether_portal`.
+    pub blk_nether_portal: u64
+    /// `minecraft:end_portal`.
+    pub blk_end_portal: u64
+    /// `minecraft:end_portal_frame`.
+    pub blk_end_portal_frame: u64
+    /// `minecraft:end_gateway`.
+    pub blk_end_gateway: u64
+    /// `minecraft:dragon_egg`.
+    pub blk_dragon_egg: u64
+    /// `minecraft:barrier`.
+    pub blk_barrier: u64
+    /// `minecraft:command_block`.
+    pub blk_cmd: u64
+    /// `minecraft:chain_command_block`.
+    pub blk_chain_cmd: u64
+    /// `minecraft:repeating_command_block`.
+    pub blk_rep_cmd: u64
+    /// `minecraft:structure_block`.
+    pub blk_struct: u64
+    /// `minecraft:structure_void`.
+    pub blk_struct_void: u64
+    /// `minecraft:jigsaw`.
+    pub blk_jigsaw: u64
+    /// `minecraft:reinforced_deepslate`.
+    pub blk_reinforced_deepslate: u64
+    /// `minecraft:lava`.
+    pub blk_lava: u64
+    /// `minecraft:fire`.
+    pub blk_fire: u64
+    /// `minecraft:soul_fire`.
+    pub blk_soul_fire: u64
+    /// `minecraft:cactus`.
+    pub blk_cactus: u64
+    /// `yigd:c2s` channel hash.
+    pub ch_c2s: u64
+    /// `yigd:s2c` channel hash.
+    pub ch_s2c: u64
+    /// `minecraft:keep_inventory` gamerule hash.
+    pub rule_keep_inv: u64
+    /// `yigd:grave_id` component key hash.
+    pub comp_grave_id: u64
+    /// `yigd:grave_location` component key hash.
+    pub comp_grave_loc: u64
+    /// `minecraft:custom_name` component key hash.
+    pub comp_custom_name: u64
+    /// `minecraft:profile` component key hash.
+    pub comp_profile: u64
+    /// `minecraft:enchantments` component key hash.
+    pub comp_enchantments: u64
+}
+
+/// Computes all cached `xxh64` hashes once at init.
+pub fn cached_hashes_new() -> CachedHashes {
+    CachedHashes {
+        grave: content.id_hash_full(ID_GRAVE)
+        death_scroll: content.id_hash_full(ID_DEATH_SCROLL)
+        grave_key: content.id_hash_full(ID_GRAVE_KEY)
+        compass: content.id_hash_full(ID_COMPASS)
+        recovery_compass: content.id_hash_full(ID_RECOVERY_COMPASS)
+        player_head: content.id_hash_full(ID_PLAYER_HEAD)
+        enchanted_book: content.id_hash_full(ID_ENCHANTED_BOOK)
+        iron_shovel: content.id_hash_full(ID_IRON_SHOVEL)
+        barrier: content.id_hash_full(ID_BARRIER)
+        ender_pearl: content.id_hash_full(ID_ENDER_PEARL)
+        ench_soulbound: content.id_hash_full(ID_ENCH_SOULBOUND)
+        ench_death_sight: content.id_hash_full(ID_ENCH_DEATH_SIGHT)
+        ench_vanishing: content.id_hash_full(ID_ENCH_VANISHING)
+        ench_binding: content.id_hash_full(ID_ENCH_BINDING)
+        ench_silk_touch: content.id_hash_full(ID_ENCH_SILK_TOUCH)
+        tag_soft_whitelist: content.id_hash_full(TAG_REPLACE_SOFT_WHITELIST)
+        tag_strict_blacklist: content.id_hash_full(TAG_KEEP_STRICT_BLACKLIST)
+        tag_replace_grave_blacklist: content.id_hash_full(TAG_REPLACE_GRAVE_BLACKLIST)
+        tag_natural_soulbound: content.id_hash_full(TAG_NATURAL_SOULBOUND)
+        tag_natural_vanishing: content.id_hash_full(TAG_NATURAL_VANISHING)
+        tag_loss_immune: content.id_hash_full(TAG_LOSS_IMMUNE)
+        tag_grave_incompatible: content.id_hash_full(TAG_GRAVE_INCOMPATIBLE)
+        tag_shovels: content.id_hash_full(TAG_SHOVELS)
+        tag_ench_soulbound: content.id_hash_full(TAG_ENCH_SOULBOUND)
+        tag_ench_vanishing: content.id_hash_full(TAG_ENCH_VANISHING)
+        tag_ench_death_sight: content.id_hash_full(TAG_ENCH_DEATH_SIGHT)
+        blk_bedrock: content.id_hash_full("minecraft:bedrock")
+        blk_nether_portal: content.id_hash_full("minecraft:nether_portal")
+        blk_end_portal: content.id_hash_full("minecraft:end_portal")
+        blk_end_portal_frame: content.id_hash_full("minecraft:end_portal_frame")
+        blk_end_gateway: content.id_hash_full("minecraft:end_gateway")
+        blk_dragon_egg: content.id_hash_full("minecraft:dragon_egg")
+        blk_barrier: content.id_hash_full("minecraft:barrier")
+        blk_cmd: content.id_hash_full("minecraft:command_block")
+        blk_chain_cmd: content.id_hash_full("minecraft:chain_command_block")
+        blk_rep_cmd: content.id_hash_full("minecraft:repeating_command_block")
+        blk_struct: content.id_hash_full("minecraft:structure_block")
+        blk_struct_void: content.id_hash_full("minecraft:structure_void")
+        blk_jigsaw: content.id_hash_full("minecraft:jigsaw")
+        blk_reinforced_deepslate: content.id_hash_full("minecraft:reinforced_deepslate")
+        blk_lava: content.id_hash_full("minecraft:lava")
+        blk_fire: content.id_hash_full("minecraft:fire")
+        blk_soul_fire: content.id_hash_full("minecraft:soul_fire")
+        blk_cactus: content.id_hash_full("minecraft:cactus")
+        ch_c2s: marrow.channel_hash(NET_CHANNEL_C2S)
+        ch_s2c: marrow.channel_hash(NET_CHANNEL_S2C)
+        rule_keep_inv: std.hash.xxh64(RULE_KEEP_INVENTORY, 0u64)
+        comp_grave_id: component.component_key_hash(COMP_GRAVE_ID)
+        comp_grave_loc: component.component_key_hash(COMP_GRAVE_LOCATION)
+        comp_custom_name: component.component_key_hash(component.KEY_CUSTOM_NAME)
+        comp_profile: component.component_key_hash(COMP_PROFILE)
+        comp_enchantments: component.component_key_hash(component.KEY_ENCHANTMENTS)
+    }
+}
+
+/// Returns `true` for blocks that a grave must never overwrite under any fallback pass.
+@budget(max_heap_allocs: 0)
+pub fn is_hard_protected_block(h: CachedHashes, block_hash: u64) -> bool {
+    block_hash == h.grave
+        || block_hash == h.blk_bedrock
+        || block_hash == h.blk_nether_portal
+        || block_hash == h.blk_end_portal
+        || block_hash == h.blk_end_portal_frame
+        || block_hash == h.blk_end_gateway
+        || block_hash == h.blk_dragon_egg
+        || block_hash == h.blk_barrier
+        || block_hash == h.blk_cmd
+        || block_hash == h.blk_chain_cmd
+        || block_hash == h.blk_rep_cmd
+        || block_hash == h.blk_struct
+        || block_hash == h.blk_struct_void
+        || block_hash == h.blk_jigsaw
+        || block_hash == h.blk_reinforced_deepslate
+}
+
+/// Returns `true` for default `#yigd:replace_grave_blacklist` blocks (lava, fire, soul fire, cactus).
+@budget(max_heap_allocs: 0)
+pub fn is_default_replace_grave_blacklisted(h: CachedHashes, block_hash: u64) -> bool {
+    block_hash == h.blk_lava
+        || block_hash == h.blk_fire
+        || block_hash == h.blk_soul_fire
+        || block_hash == h.blk_cactus
+        || block_hash == h.grave
+}
+
+/// Exact 4-box `VoxelShape` for `yigd:grave[facing=north]` (matching upstream `GraveBlock.SHAPE_NORTH`).
+pub fn grave_boxes_north() -> [content.QuarterBox; 4] {
+    [
+        content.QuarterBox.from_pixels(0i16, 0i16, 0i16, 16i16, 1i16, 16i16),
+        content.QuarterBox.from_pixels(2i16, 1i16, 10i16, 14i16, 3i16, 15i16),
+        content.QuarterBox.from_pixels(3i16, 3i16, 11i16, 13i16, 15i16, 14i16),
+        content.QuarterBox.from_pixels(4i16, 15i16, 11i16, 12i16, 16i16, 14i16),
+    ]
+}
+
+/// Exact 4-box `VoxelShape` for `yigd:grave[facing=south]` (matching upstream `GraveBlock.SHAPE_SOUTH`).
+pub fn grave_boxes_south() -> [content.QuarterBox; 4] {
+    [
+        content.QuarterBox.from_pixels(0i16, 0i16, 0i16, 16i16, 1i16, 16i16),
+        content.QuarterBox.from_pixels(2i16, 1i16, 1i16, 14i16, 3i16, 6i16),
+        content.QuarterBox.from_pixels(3i16, 3i16, 2i16, 13i16, 15i16, 5i16),
+        content.QuarterBox.from_pixels(4i16, 15i16, 2i16, 12i16, 16i16, 5i16),
+    ]
+}
+
+/// Exact 4-box `VoxelShape` for `yigd:grave[facing=east]` (matching upstream `GraveBlock.SHAPE_EAST`).
+pub fn grave_boxes_east() -> [content.QuarterBox; 4] {
+    [
+        content.QuarterBox.from_pixels(0i16, 0i16, 0i16, 16i16, 1i16, 16i16),
+        content.QuarterBox.from_pixels(1i16, 1i16, 2i16, 6i16, 3i16, 14i16),
+        content.QuarterBox.from_pixels(2i16, 3i16, 3i16, 5i16, 15i16, 13i16),
+        content.QuarterBox.from_pixels(2i16, 15i16, 4i16, 5i16, 16i16, 12i16),
+    ]
+}
+
+/// Exact 4-box `VoxelShape` for `yigd:grave[facing=west]` (matching upstream `GraveBlock.SHAPE_WEST`).
+pub fn grave_boxes_west() -> [content.QuarterBox; 4] {
+    [
+        content.QuarterBox.from_pixels(0i16, 0i16, 0i16, 16i16, 1i16, 16i16),
+        content.QuarterBox.from_pixels(10i16, 1i16, 2i16, 15i16, 3i16, 14i16),
+        content.QuarterBox.from_pixels(11i16, 3i16, 3i16, 14i16, 15i16, 13i16),
+        content.QuarterBox.from_pixels(11i16, 15i16, 4i16, 14i16, 16i16, 12i16),
+    ]
+}
+
+priv fn set_grave_shape_all(
+    mut pack: content.ContentPackBuilder,
+    state_key: u16,
+    boxes: [content.QuarterBox],
+) {
+    let _: bool = pack.set_block_shape_msh2(RES_NS, PATH_GRAVE, state_key, boxes)
+    let _: bool = pack.set_block_shape_msh2_channel(RES_NS, PATH_GRAVE, state_key, content.MSH2_CH_COLLISION, boxes)
+    let _: bool = pack.set_block_shape_msh2_channel(RES_NS, PATH_GRAVE, state_key, content.MSH2_CH_RAYCAST, boxes)
+}
+
+priv fn make_plain_item_def(max_stack: u16, flags: u32, model_id: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category: content.ITEM_PLAIN
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 1.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags
+        block_id: 0u32
+        model_id
+        tab_id: content.CREATIVE_TAB_UNASSIGNED
+    }
+}
+
+/// Registers `yigd:grave` (block + block item + exact 4-cardinal `MSH2` shapes),
+/// `yigd:death_scroll`, and `yigd:grave_key` into `minecraft:functional_blocks`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    // Non-tickless so `Mc264Adapter.buildBlockProperties` assigns `PushReaction.IMMOVEABLE`,
+    // matching upstream `BaseEntityBlock` (pistons cannot push or destroy graves).
+    let grave_def: content.BlockDef = content.BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: GRAVE_HARDNESS
+        blast_res: GRAVE_BLAST_RES
+        light_level: 0u8
+        min_tool_tier: 0u8
+        tool_kind_mask: content.TOOL_PICKAXE
+        render_layer: content.RENDER_CUTOUT
+        flags: content.BLK_WATERLOGGABLE | content.BLK_SUB_BOX_SHAPE
+        state_bits: content.STATE_FACING | content.STATE_WATERLOGGED
+        model_id: 0u32
+        loot_table_id: 0u32
+        map_color: GRAVE_MAP_COLOR
+    }
+    pack.add_block_with_shape(
+        RES_NS,
+        PATH_GRAVE,
+        grave_def,
+        content.BlockShapeBox {
+            min_x: 0u8
+            min_y: 0u8
+            min_z: 0u8
+            max_x: 16u8
+            max_y: 16u8
+            max_z: 16u8
+        },
+    )
+
+    let bn: [content.QuarterBox; 4] = grave_boxes_north()
+    let bs: [content.QuarterBox; 4] = grave_boxes_south()
+    let bw: [content.QuarterBox; 4] = grave_boxes_west()
+    let be: [content.QuarterBox; 4] = grave_boxes_east()
+    set_grave_shape_all(mut pack, DIR_3D_NORTH, bn)
+    set_grave_shape_all(mut pack, DIR_3D_SOUTH, bs)
+    set_grave_shape_all(mut pack, DIR_3D_WEST, bw)
+    set_grave_shape_all(mut pack, DIR_3D_EAST, be)
+    set_grave_shape_all(mut pack, content.MSH2_STATE_DEFAULT, bn)
+
+    // Append to vanilla `minecraft:functional_blocks` (matches upstream `ItemGroupEvents`).
+    let tab_def: content.CreativeTabDef = content.CreativeTabDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        title_off: 0u32
+        title_len: 0u32
+        icon_item_id: content.CREATIVE_TAB_ICON_NONE
+        sort_order: 0u16
+        flags: 0u16
+    }
+    pack.add_creative_tab(VANILLA_NS, TAB_FUNCTIONAL_BLOCKS, "", tab_def)
+
+    let grave_item: content.ItemDef = content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 64u16
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category: content.ITEM_BLOCK_ITEM
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 1.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: 0u32
+        block_id: 0u32
+        model_id: 0u32
+        tab_id: content.CREATIVE_TAB_UNASSIGNED
+    }
+    pack.add_item_in_tab(RES_NS, PATH_GRAVE, grave_item, VANILLA_NS, TAB_FUNCTIONAL_BLOCKS)
+
+    // Upstream `DeathScrollItem` and `GraveKeyItem` use default `new Item.Properties()` (max stack 64).
+    pack.add_item_in_tab(
+        RES_NS,
+        PATH_DEATH_SCROLL,
+        make_plain_item_def(64u16, content.ITEM_CONSUME_USE_CLIENT, 1u32),
+        VANILLA_NS,
+        TAB_FUNCTIONAL_BLOCKS,
+    )
+    pack.add_item_in_tab(
+        RES_NS,
+        PATH_GRAVE_KEY,
+        make_plain_item_def(64u16, 0u32, 2u32),
+        VANILLA_NS,
+        TAB_FUNCTIONAL_BLOCKS,
+    )
+}

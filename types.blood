@@ -1,0 +1,1423 @@
+namespace yigd
+
+// Core domain types, enums, UUID/time/PRNG helpers, and store records for `yigd`.
+
+/// Maximum graves kept per player when `maxBackupsPerPerson` is configured high.
+pub const HARD_MAX_BACKUPS_PER_PLAYER: u64 = 500u64
+
+/// Maximum total graves retained in one world store (guards against unbounded memory / save bloat).
+pub const HARD_MAX_TOTAL_GRAVES: u64 = 8192u64
+
+/// Maximum decorative graves tracked in one world store.
+pub const HARD_MAX_DECO_GRAVES: u64 = 4096u64
+
+/// Maximum extra (non-vanilla-41) items stored in one `InventoryData`.
+pub const MAX_EXTRA_ITEMS: u64 = 256u64
+
+/// Maximum modded-inventory (e.g. `accessories`) slots stored in one `InventoryData`.
+pub const MAX_COMPAT_ITEMS: u64 = 256u64
+
+/// Maximum items in a single Minecraft stack (`26.4.1` `DataComponents.MAX_STACK_SIZE` cap is `99`).
+pub const MAX_STACK_CAP: u32 = 99u32
+
+/// Maximum UTF-8 bytes for a stored player name.
+pub const MAX_NAME_BYTES: u64 = 64u64
+
+/// Maximum UTF-8 bytes for a stored death message or decorative grave text.
+pub const MAX_TEXT_BYTES: u64 = 256u64
+
+/// Maximum UTF-8 bytes for a stored dimension ID or blockstate string.
+pub const MAX_ID_BYTES: u64 = 256u64
+
+/// Maximum pending offline robbery notifications stored globally.
+pub const MAX_PENDING_ROBBERIES: u64 = 512u64
+
+/// Maximum entries in the whitelist/blacklist.
+pub const MAX_LIST_PLAYERS: u64 = 2048u64
+
+/// Maximum graveyard coordinates after `point2point` expansion.
+pub const MAX_GRAVEYARD_COORDS: u64 = 4096u64
+
+/// `StoredStack.flags` bit 0: renders enchantment glint.
+pub const SF_GLINT: u16 = 1u16 << 0u16
+/// `StoredStack.flags` bit 1: has a vanishing enchantment (`#yigd:vanishing` / `minecraft:vanishing_curse`).
+pub const SF_VANISHING: u16 = 1u16 << 1u16
+/// `StoredStack.flags` bit 2: has a soulbound enchantment (`#yigd:soulbound` / `yigd:soulbound`).
+pub const SF_SOULBOUND: u16 = 1u16 << 2u16
+/// `StoredStack.flags` bit 3: has a binding curse (`minecraft:binding_curse`).
+pub const SF_BINDING: u16 = 1u16 << 3u16
+/// `StoredStack.flags` bit 4: tagged `#yigd:loss_immune`.
+pub const SF_LOSS_IMMUNE: u16 = 1u16 << 4u16
+/// `StoredStack.flags` bit 5: tagged `#yigd:natural_soulbound`.
+pub const SF_NATURAL_SOULBOUND: u16 = 1u16 << 5u16
+/// `StoredStack.flags` bit 6: tagged `#yigd:natural_vanishing`.
+pub const SF_NATURAL_VANISHING: u16 = 1u16 << 6u16
+/// `StoredStack.flags` bit 7: tagged `#yigd:grave_incompatible`.
+pub const SF_GRAVE_INCOMPATIBLE: u16 = 1u16 << 7u16
+/// `StoredStack.flags` bit 8: has `minecraft:custom_name`.
+pub const SF_CUSTOM_NAME: u16 = 1u16 << 8u16
+/// `StoredStack.flags` bit 9: has `Botania_keepIvy = true` in `minecraft:custom_data`.
+pub const SF_KEEP_IVY: u16 = 1u16 << 9u16
+/// `StoredStack.flags` bit 10: has `minecraft:container` or `minecraft:bundle_contents`.
+pub const SF_CONTAINER: u16 = 1u16 << 10u16
+/// `StoredStack.flags` bit 11: item is an enchanted book (stored enchantments only, not active).
+pub const SF_STORED_ENCHANTS_ONLY: u16 = 1u16 << 11u16
+/// Bitmask of all valid `StoredStack.flags` bits.
+pub const SF_MASK: u16 = 0x0FFFu16
+
+/// 128-bit UUID stored as two big-endian-order 64-bit halves `(hi, lo)`.
+@derive(Copy, Eq)
+pub struct Uuid128 {
+    /// Most significant 64 bits.
+    pub hi: u64
+    /// Least significant 64 bits.
+    pub lo: u64
+}
+
+/// Returns the all-zero nil UUID.
+@budget(max_heap_allocs: 0)
+pub fn uuid_zero() -> Uuid128 {
+    Uuid128 { hi: 0u64, lo: 0u64 }
+}
+
+/// Returns `true` when `u` is the nil UUID.
+@budget(max_heap_allocs: 0)
+pub fn uuid_is_zero(u: Uuid128) -> bool {
+    u.hi == 0u64 && u.lo == 0u64
+}
+
+/// Returns `true` when `a` and `b` are equal.
+@budget(max_heap_allocs: 0)
+pub fn uuid_eq(a: Uuid128, b: Uuid128) -> bool {
+    a.hi == b.hi && a.lo == b.lo
+}
+
+/// Advances a deterministic SplitMix64 PRNG state and returns the next `u64`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn rng_next_u64(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Returns a deterministic random integer in `0..bound` (`0` when `bound == 0`).
+@budget(max_heap_allocs: 0)
+pub fn rng_bound(mut state: u64, bound: u64) -> u64 {
+    if bound <= 1u64 {
+        return 0u64
+    }
+    rng_next_u64(mut state) % bound
+}
+
+/// Generates a non-zero RFC-4122 v4-shaped UUID from `rng_state` and a monotonic counter.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn uuid_next(mut rng_state: u64, seq: u64) -> Uuid128 {
+    let a: u64 = rng_next_u64(mut rng_state) ^ (seq * 0x9E37_79B9_7F4A_7C15u64)
+    let b: u64 = rng_next_u64(mut rng_state) ^ (seq + 1u64)
+    let hi: u64 = (a & 0xFFFF_FFFF_FFFF_0FFFu64) | 0x0000_0000_0000_4000u64
+    let lo: u64 = (b & 0x3FFF_FFFF_FFFF_FFFFu64) | 0x8000_0000_0000_0000u64
+    Uuid128 { hi, lo }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hex_nibble_char(v: u8) -> u8 {
+    let n: u8 = v & 0x0Fu8
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+
+
+/// Formats `u` as canonical lowercase `8-4-4-4-12` UUID text.
+pub fn uuid_to_str(u: Uuid128) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        b.push_byte(hex_nibble_char(((u.hi >> shift) & 0xFu64).to_u8()))
+        if i == 7u64 || i == 11u64 || i == 15u64 {
+            b.push_byte('-')
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 16u64 {
+        let shift: u64 = (15u64 - j) * 4u64
+        b.push_byte(hex_nibble_char(((u.lo >> shift) & 0xFu64).to_u8()))
+        if j == 3u64 {
+            b.push_byte('-')
+        }
+        j += 1u64
+    }
+    b.to_str() ?? "00000000-0000-0000-0000-000000000000"
+}
+
+/// Parses a canonical `8-4-4-4-12` (36-byte) or compact (32-byte) hex UUID.
+@budget(max_heap_allocs: 0)
+pub fn uuid_parse(s: str) -> Option<Uuid128> {
+    let n: u64 = s.len()
+    if n != 36u64 && n != 32u64 {
+        return .None
+    }
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    let nib: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if n == 36u64 && (i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64) {
+            if c != '-' {
+                return .None
+            }
+            i += 1u64
+            continue
+        }
+        let v: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10u8).to_u64()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        if nib < 16u64 {
+            hi = (hi << 4u64) | v
+        } else {
+            lo = (lo << 4u64) | v
+        }
+        nib += 1u64
+        i += 1u64
+    }
+    if nib != 32u64 {
+        return .None
+    }
+    .Some(Uuid128 { hi, lo })
+}
+
+/// Integer block coordinate in a dimension.
+@derive(Copy, Eq)
+pub struct BlockCoord {
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+}
+
+/// Returns `(0, 0, 0)`.
+@budget(max_heap_allocs: 0)
+pub fn coord_zero() -> BlockCoord {
+    BlockCoord { x: 0i32, y: 0i32, z: 0i32 }
+}
+
+/// Floors a finite `f64` safely into `i32`.
+@budget(max_heap_allocs: 0)
+pub fn floor_i32(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        return 0i32
+    }
+    let f: f64 = std.f64.floor(v)
+    if f <= -2147483648.0f64 {
+        -2147483647i32 - 1i32
+    } else if f >= 2147483647.0f64 {
+        2147483647i32
+    } else {
+        f.to_i32()
+    }
+}
+
+/// Floor-divides a block coordinate by 16 to get its chunk coordinate.
+@budget(max_heap_allocs: 0)
+pub fn floor_div16(v: i32) -> i32 {
+    if v >= 0i32 { v / 16i32 } else { (v + 1i32) / 16i32 - 1i32 }
+}
+
+/// Horizontal 4-cardinal facing for `yigd:grave`.
+@derive(Copy, Eq)
+pub enum Facing {
+    /// `-Z` (`get3DDataValue() == 2`).
+    North
+    /// `+Z` (`get3DDataValue() == 3`).
+    South
+    /// `-X` (`get3DDataValue() == 4`).
+    West
+    /// `+X` (`get3DDataValue() == 5`).
+    East
+}
+
+/// Encodes `Facing` as `0..=3`.
+@budget(max_heap_allocs: 0)
+pub fn facing_to_u8(f: Facing) -> u8 {
+    match f {
+        .North => 0u8,
+        .South => 1u8,
+        .West => 2u8,
+        .East => 3u8,
+    }
+}
+
+/// Decodes `Facing` from `0..=3`.
+@budget(max_heap_allocs: 0)
+pub fn facing_from_u8(v: u8) -> Option<Facing> {
+    if v == 0u8 { .Some(.North) }
+    else if v == 1u8 { .Some(.South) }
+    else if v == 2u8 { .Some(.West) }
+    else if v == 3u8 { .Some(.East) }
+    else { .None }
+}
+
+/// Returns the lowercase Minecraft property name for `f`.
+@budget(max_heap_allocs: 0)
+pub fn facing_name(f: Facing) -> str {
+    match f {
+        .North => "north",
+        .South => "south",
+        .West => "west",
+        .East => "east",
+    }
+}
+
+/// Parses a lowercase or uppercase cardinal direction name.
+@budget(max_heap_allocs: 0)
+pub fn facing_parse(s: str) -> Option<Facing> {
+    if s == "north" || s == "NORTH" { .Some(.North) }
+    else if s == "south" || s == "SOUTH" { .Some(.South) }
+    else if s == "west" || s == "WEST" { .Some(.West) }
+    else if s == "east" || s == "EAST" { .Some(.East) }
+    else { .None }
+}
+
+/// Converts a Minecraft entity yaw (degrees; `0` = south, `90` = west, `180` = north, `-90` = east)
+/// to its horizontal `Facing`, matching `Direction.fromYRot`.
+@budget(max_heap_allocs: 0)
+pub fn facing_from_yaw(yaw_deg: f32) -> Facing {
+    if !std.f32.is_finite(yaw_deg) {
+        return .North
+    }
+    let idx_f: f64 = std.f64.floor((yaw_deg.to_f64() / 90.0f64) + 0.5f64)
+    let idx: i64 = if idx_f < -1_000_000.0f64 || idx_f > 1_000_000.0f64 { 0i64 } else { idx_f.to_i64() }
+    let m: i64 = ((idx % 4i64) + 4i64) % 4i64
+    if m == 0i64 { .South }
+    else if m == 1i64 { .West }
+    else if m == 2i64 { .North }
+    else { .East }
+}
+
+/// Returns the canonical `yigd:grave[facing=...,waterlogged=...]` blockstate string.
+pub fn grave_state_name(f: Facing, waterlogged: bool) -> str {
+    let fnm: str = facing_name(f)
+    let wl: str = if waterlogged { "true" } else { "false" }
+    "yigd:grave[facing=$fnm,waterlogged=$wl]"
+}
+
+/// Extracts `Facing` from a blockstate string containing `facing=<dir>`.
+@budget(max_heap_allocs: 0)
+pub fn facing_from_state_name(s: str) -> Facing {
+    if s.contains("facing=south") { .South }
+    else if s.contains("facing=west") { .West }
+    else if s.contains("facing=east") { .East }
+    else { .North }
+}
+
+/// Per-item death disposition matching upstream `DropRule`.
+@derive(Copy, Eq)
+pub enum DropRule {
+    /// Drop on the ground at death even when a grave generates.
+    Drop
+    /// Keep on the player across respawn (soulbound).
+    Keep
+    /// Destroy on death (vanishing).
+    Destroy
+    /// Store inside the grave (or drop on the ground if no grave generates).
+    PutInGrave
+}
+
+/// Encodes `DropRule` as `0..=3`.
+@budget(max_heap_allocs: 0)
+pub fn drop_rule_to_u8(r: DropRule) -> u8 {
+    match r {
+        .Drop => 0u8,
+        .Keep => 1u8,
+        .Destroy => 2u8,
+        .PutInGrave => 3u8,
+    }
+}
+
+/// Decodes `DropRule` from `0..=3`.
+@budget(max_heap_allocs: 0)
+pub fn drop_rule_from_u8(v: u8) -> Option<DropRule> {
+    if v == 0u8 { .Some(.Drop) }
+    else if v == 1u8 { .Some(.Keep) }
+    else if v == 2u8 { .Some(.Destroy) }
+    else if v == 3u8 { .Some(.PutInGrave) }
+    else { .None }
+}
+
+/// Returns the upstream enum name for `DropRule`.
+@budget(max_heap_allocs: 0)
+pub fn drop_rule_name(r: DropRule) -> str {
+    match r {
+        .Drop => "DROP",
+        .Keep => "KEEP",
+        .Destroy => "DESTROY",
+        .PutInGrave => "PUT_IN_GRAVE",
+    }
+}
+
+/// Parses an upstream `DropRule` name, returning `fallback` on unknown text.
+@budget(max_heap_allocs: 0)
+pub fn drop_rule_parse(s: str, fallback: DropRule) -> DropRule {
+    if s == "DROP" { .Drop }
+    else if s == "KEEP" { .Keep }
+    else if s == "DESTROY" { .Destroy }
+    else if s == "PUT_IN_GRAVE" { .PutInGrave }
+    else { fallback }
+}
+
+/// Slot layout priority when merging a grave with a player's current inventory.
+@derive(Copy, Eq)
+pub enum ClaimPriority {
+    /// Keep the player's current slot layout; fit grave items around it.
+    Inventory
+    /// Restore the grave's slot layout; fit current items around it.
+    Grave
+}
+
+/// Encodes `ClaimPriority` as `0..=1`.
+@budget(max_heap_allocs: 0)
+pub fn priority_to_u8(p: ClaimPriority) -> u8 {
+    match p { .Inventory => 0u8, .Grave => 1u8 }
+}
+
+/// Decodes `ClaimPriority` from `0..=1`.
+@budget(max_heap_allocs: 0)
+pub fn priority_from_u8(v: u8) -> Option<ClaimPriority> {
+    if v == 0u8 { .Some(.Inventory) }
+    else if v == 1u8 { .Some(.Grave) }
+    else { .None }
+}
+
+/// Returns the upstream enum name for `ClaimPriority`.
+@budget(max_heap_allocs: 0)
+pub fn priority_name(p: ClaimPriority) -> str {
+    match p { .Inventory => "INVENTORY", .Grave => "GRAVE" }
+}
+
+/// Where retrieved grave items go on claim.
+@derive(Copy, Eq)
+pub enum DropType {
+    /// Drop all grave contents on the ground at the grave position.
+    OnGround
+    /// Merge directly into the claiming player's inventory (dropping overflow).
+    InInventory
+}
+
+/// Returns the upstream enum name for `DropType`.
+@budget(max_heap_allocs: 0)
+pub fn drop_type_name(d: DropType) -> str {
+    match d { .OnGround => "ON_GROUND", .InInventory => "IN_INVENTORY" }
+}
+
+/// Experience drop calculation mode matching upstream `ExpDropBehaviour`.
+@derive(Copy, Eq)
+pub enum ExpDropBehaviour {
+    /// Use `dropPercentage` of total XP.
+    Percentage
+    /// Use vanilla `min(level * 7, 100)`.
+    Vanilla
+    /// Use `max(vanilla, percentage)`.
+    BestOfBoth
+    /// Use `min(vanilla, percentage)`.
+    WorstOfBoth
+}
+
+/// Returns the upstream enum name for `ExpDropBehaviour`.
+@budget(max_heap_allocs: 0)
+pub fn exp_behaviour_name(b: ExpDropBehaviour) -> str {
+    match b {
+        .Percentage => "PERCENTAGE",
+        .Vanilla => "VANILLA",
+        .BestOfBoth => "BEST_OF_BOTH",
+        .WorstOfBoth => "WORST_OF_BOTH",
+    }
+}
+
+/// Lifecycle status of a backed-up grave.
+@derive(Copy, Eq)
+pub enum GraveStatus {
+    /// Active, unclaimed grave.
+    Unclaimed
+    /// Already claimed or restored.
+    Claimed
+    /// Grave block was destroyed, timed out, or could not be placed.
+    Destroyed
+}
+
+/// Encodes `GraveStatus` as `0..=2`.
+@budget(max_heap_allocs: 0)
+pub fn status_to_u8(s: GraveStatus) -> u8 {
+    match s { .Unclaimed => 0u8, .Claimed => 1u8, .Destroyed => 2u8 }
+}
+
+/// Decodes `GraveStatus` from `0..=2`.
+@budget(max_heap_allocs: 0)
+pub fn status_from_u8(v: u8) -> Option<GraveStatus> {
+    if v == 0u8 { .Some(.Unclaimed) }
+    else if v == 1u8 { .Some(.Claimed) }
+    else if v == 2u8 { .Some(.Destroyed) }
+    else { .None }
+}
+
+/// Returns the translucent `0xRRGGBBAA` row tint matching upstream `GraveStatus.getTransparentColor`.
+@budget(max_heap_allocs: 0)
+pub fn status_tint_rgba(s: GraveStatus) -> u32 {
+    match s {
+        .Claimed => 0x00FF_0030u32,
+        .Destroyed => 0xFF00_0030u32,
+        .Unclaimed => 0xFFFF_0030u32,
+    }
+}
+
+/// Grave-generation player filter list mode.
+@derive(Copy, Eq)
+pub enum ListMode {
+    /// Only listed players generate graves.
+    Whitelist
+    /// Listed players do not generate graves (default).
+    Blacklist
+}
+
+/// Returns the upstream enum name for `ListMode`.
+@budget(max_heap_allocs: 0)
+pub fn list_mode_name(m: ListMode) -> str {
+    match m { .Whitelist => "WHITELIST", .Blacklist => "BLACKLIST" }
+}
+
+/// Configurable duration unit for robbing delay and grave timeout.
+@derive(Copy, Eq)
+pub enum TimeUnitCfg {
+    /// Seconds (`1 s`).
+    Seconds
+    /// Minutes (`60 s`).
+    Minutes
+    /// Hours (`3600 s`).
+    Hours
+    /// Days (`86400 s`).
+    Days
+}
+
+/// Converts `(amount, unit)` to seconds, saturating safely at `1_000_000_000`.
+@budget(max_heap_allocs: 0)
+pub fn time_unit_to_seconds(amount: i32, unit: TimeUnitCfg) -> i64 {
+    if amount <= 0i32 {
+        return 0i64
+    }
+    let mul: i64 = match unit {
+        .Seconds => 1i64,
+        .Minutes => 60i64,
+        .Hours => 3600i64,
+        .Days => 86400i64,
+    }
+    let a: i64 = amount.to_i64()
+    if a > 1_000_000_000i64 / mul {
+        1_000_000_000i64
+    } else {
+        a * mul
+    }
+}
+
+/// Returns the upstream enum name for `TimeUnitCfg`.
+@budget(max_heap_allocs: 0)
+pub fn time_unit_name(u: TimeUnitCfg) -> str {
+    match u {
+        .Seconds => "SECONDS",
+        .Minutes => "MINUTES",
+        .Hours => "HOURS",
+        .Days => "DAYS",
+    }
+}
+
+/// Grave Key matching mode.
+@derive(Copy, Eq)
+pub enum KeyTargeting {
+    /// Unlocks any grave.
+    AnyGrave
+    /// Unlocks any grave owned by the bound player.
+    PlayerGrave
+    /// Unlocks only the exact bound grave UUID.
+    SpecificGrave
+}
+
+/// Returns the upstream enum name for `KeyTargeting`.
+@budget(max_heap_allocs: 0)
+pub fn key_targeting_name(k: KeyTargeting) -> str {
+    match k {
+        .AnyGrave => "ANY_GRAVE",
+        .PlayerGrave => "PLAYER_GRAVE",
+        .SpecificGrave => "SPECIFIC_GRAVE",
+    }
+}
+
+/// Death Scroll right-click action.
+@derive(Copy, Eq)
+pub enum ScrollClickFn {
+    /// Open `GraveOverviewScreen` for the bound grave.
+    ViewContents
+    /// Remotely claim the bound grave (subject to normal claim rules).
+    RestoreContents
+    /// Teleport the player to the bound grave's dimension and position.
+    TeleportToLocation
+}
+
+/// Returns the upstream enum name for `ScrollClickFn`.
+@budget(max_heap_allocs: 0)
+pub fn scroll_fn_name(f: ScrollClickFn) -> str {
+    match f {
+        .ViewContents => "VIEW_CONTENTS",
+        .RestoreContents => "RESTORE_CONTENTS",
+        .TeleportToLocation => "TELEPORT_TO_LOCATION",
+    }
+}
+
+/// Grave Compass closest-grave tracking mode.
+@derive(Copy, Eq)
+pub enum CompassTarget {
+    /// Point only to the single linked grave.
+    Disabled
+    /// Point to the holder's closest unclaimed grave in the current dimension.
+    Player
+    /// Point to any player's closest unclaimed grave in the current dimension.
+    All
+}
+
+/// Returns the upstream enum name for `CompassTarget`.
+@budget(max_heap_allocs: 0)
+pub fn compass_target_name(t: CompassTarget) -> str {
+    match t {
+        .Disabled => "DISABLED",
+        .Player => "PLAYER",
+        .All => "ALL",
+    }
+}
+
+/// `yigd:death_sight` enchantment highlight target mode.
+@derive(Copy, Eq)
+pub enum DeathSightTarget {
+    /// Highlight only the wearer's own unclaimed graves.
+    OwnGraves
+    /// Highlight all player-owned unclaimed graves.
+    PlayerGraves
+    /// Highlight all graves including decorative graves.
+    AllGraves
+}
+
+/// Returns the upstream enum name for `DeathSightTarget`.
+@budget(max_heap_allocs: 0)
+pub fn death_sight_target_name(t: DeathSightTarget) -> str {
+    match t {
+        .OwnGraves => "OWN_GRAVES",
+        .PlayerGraves => "PLAYER_GRAVES",
+        .AllGraves => "ALL_GRAVES",
+    }
+}
+
+/// Grave creation timestamp (in-game ticks + UTC calendar date/time).
+@derive(Copy, Eq)
+pub struct TimePoint {
+    /// World `game_time` in ticks when the grave was created.
+    pub game_time: i64
+    /// World `day_time` in ticks when the grave was created.
+    pub day_time: i64
+    /// UTC year (for example `2026`).
+    pub year: i32
+    /// UTC month (`1..=12`).
+    pub month: u8
+    /// UTC day of month (`1..=31`).
+    pub day: u8
+    /// UTC hour (`0..=23`).
+    pub hour: u8
+    /// UTC minute (`0..=59`).
+    pub minute: u8
+}
+
+/// Returns a zeroed `TimePoint` (`1970-01-01 00:00`).
+@budget(max_heap_allocs: 0)
+pub fn time_point_zero() -> TimePoint {
+    TimePoint {
+        game_time: 0i64
+        day_time: 0i64
+        year: 1970i32
+        month: 1u8
+        day: 1u8
+        hour: 0u8
+        minute: 0u8
+    }
+}
+
+/// Builds a `TimePoint` from world ticks and Unix epoch nanoseconds (Howard Hinnant civil-from-days, UTC).
+@budget(max_heap_allocs: 0)
+pub fn time_point_from_epoch_ns(game_time: i64, day_time: i64, wall_ns: u64) -> TimePoint {
+    let secs: u64 = wall_ns / 1_000_000_000u64
+    let days: i64 = (secs / 86400u64).to_i64()
+    let sod: u64 = secs % 86400u64
+    let hour: u8 = (sod / 3600u64).to_u8()
+    let minute: u8 = ((sod % 3600u64) / 60u64).to_u8()
+
+    let z: i64 = days + 719468i64
+    let era: i64 = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y: i64 = if m <= 2i64 { y0 + 1i64 } else { y0 }
+    let yc: i32 = if y < 1970i64 { 1970i32 } else if y > 9999i64 { 9999i32 } else { y.to_i32() }
+    TimePoint {
+        game_time
+        day_time
+        year: yc
+        month: m.to_u8()
+        day: d.to_u8()
+        hour
+        minute
+    }
+}
+
+/// Returns the in-game day number (`day_time / 24000`, clamped `>= 0`).
+@budget(max_heap_allocs: 0)
+pub fn time_point_day(tp: TimePoint) -> i64 {
+    if tp.day_time <= 0i64 { 0i64 } else { tp.day_time / 24000i64 }
+}
+
+/// Returns the English month name matching upstream `TimePoint.MONTH_NAMES`.
+@budget(max_heap_allocs: 0)
+pub fn month_name(m: u8) -> str {
+    if m == 1u8 { "January" }
+    else if m == 2u8 { "February" }
+    else if m == 3u8 { "March" }
+    else if m == 4u8 { "April" }
+    else if m == 5u8 { "May" }
+    else if m == 6u8 { "June" }
+    else if m == 7u8 { "July" }
+    else if m == 8u8 { "August" }
+    else if m == 9u8 { "September" }
+    else if m == 10u8 { "October" }
+    else if m == 11u8 { "November" }
+    else { "December" }
+}
+
+/// Returns the formatted hour (`1..=12` when `use_am_pm`, else `0..=23`).
+@budget(max_heap_allocs: 0)
+pub fn time_point_hour(tp: TimePoint, use_am_pm: bool) -> u8 {
+    if use_am_pm {
+        ((11u8 + tp.hour) % 12u8) + 1u8
+    } else {
+        tp.hour
+    }
+}
+
+/// Returns `" AM"` / `" PM"` when `use_am_pm`, else `""`.
+@budget(max_heap_allocs: 0)
+pub fn time_point_postfix(tp: TimePoint, use_am_pm: bool) -> str {
+    if !use_am_pm { "" }
+    else if tp.hour >= 12u8 { " PM" }
+    else { " AM" }
+}
+
+/// Compact, metadata-preserving representation of one `ItemStack`.
+@derive(Copy, Eq)
+pub struct StoredStack {
+    /// Canonical `xxh64("ns:path", 0)` item registry hash (`0` when empty).
+    pub item_hash: u64
+    /// Interned `MCP1` component patch ID (`0` when plain; Blood-range for persisted stacks).
+    pub meta_id: u32
+    /// Stack count (`0` when empty, `1..=99` when non-empty).
+    pub count: u32
+    /// Maximum stack size (`1..=99`).
+    pub max_stack: u16
+    /// Bitmask of `SF_*` flags.
+    pub flags: u16
+    /// Current durability damage (`0` when undamaged).
+    pub damage: u32
+    /// Maximum durability (`0` when undamageable).
+    pub max_damage: u32
+    /// Highest active soulbound enchantment level (`0` when none).
+    pub soulbound_level: u8
+    /// Reserved alignment byte (always `0`).
+    pub pad: u8
+}
+
+/// Returns an empty `StoredStack`.
+@budget(max_heap_allocs: 0)
+pub fn stored_empty() -> StoredStack {
+    StoredStack {
+        item_hash: 0u64
+        meta_id: 0u32
+        count: 0u32
+        max_stack: 64u16
+        flags: 0u16
+        damage: 0u32
+        max_damage: 0u32
+        soulbound_level: 0u8
+        pad: 0u8
+    }
+}
+
+/// Returns `true` when `s` is empty.
+@budget(max_heap_allocs: 0)
+pub fn stored_is_empty(s: StoredStack) -> bool {
+    s.item_hash == 0u64 || s.count == 0u32
+}
+
+/// Returns `true` when two non-empty stacks have identical item ID and component `meta_id`
+/// (and neither carries `META_ID_INVALID`) and can merge up to `max_stack`.
+@budget(max_heap_allocs: 0)
+pub fn stored_same_item_components(a: StoredStack, b: StoredStack) -> bool {
+    if stored_is_empty(a) || stored_is_empty(b) {
+        return false
+    }
+    if a.meta_id == META_ID_INVALID || b.meta_id == META_ID_INVALID {
+        return false
+    }
+    a.item_hash == b.item_hash
+        && a.meta_id == b.meta_id
+        && a.damage == b.damage
+        && a.max_damage == b.max_damage
+        && a.flags == b.flags
+        && a.max_stack == b.max_stack
+        && a.soulbound_level == b.soulbound_level
+}
+
+/// Returns a copy of `s` with `count` replaced (or `stored_empty()` when `count == 0`).
+@budget(max_heap_allocs: 0)
+pub fn stored_with_count(s: StoredStack, count: u32) -> StoredStack {
+    if count == 0u32 || s.item_hash == 0u64 {
+        return stored_empty()
+    }
+    let out: StoredStack = s
+    out.count = count
+    out
+}
+
+/// One inventory slot paired with its resolved `DropRule`.
+@derive(Copy, Eq)
+pub struct GraveItem {
+    /// Stored item stack.
+    pub stack: StoredStack
+    /// Resolved death drop rule.
+    pub drop_rule: DropRule
+}
+
+/// Returns an empty `GraveItem` with `DropRule.PutInGrave`.
+@budget(max_heap_allocs: 0)
+pub fn grave_item_empty() -> GraveItem {
+    GraveItem { stack: stored_empty(), drop_rule: .PutInGrave }
+}
+
+/// One addressed modded-inventory slot (for example `accessories.api.v1`).
+@derive(Copy, Eq)
+pub struct CompatSlotEntry {
+    /// `xxh64(mod_id, 0)` (for example `xxh64("accessories", 0)`).
+    pub mod_hash: u64
+    /// `xxh64(slot_name, 0)` (for example `xxh64("ring", 0)`).
+    pub slot_hash: u64
+    /// Zero-based slot index within `slot_hash`.
+    pub index: u32
+    /// `true` when this is a cosmetic override slot.
+    pub cosmetic: bool
+    /// Render visibility flag.
+    pub visible: bool
+    /// Stored item stack and drop rule.
+    pub item: GraveItem
+}
+
+/// Full captured inventory (41 vanilla slots + optional extra items + modded compat slots).
+pub struct InventoryData {
+    /// Vanilla slots `0..41` (`0..36` main, `36..40` armor, `40` offhand), followed by extra slots (`41+`).
+    pub items: Vec<GraveItem>
+    /// Modded-inventory slots (such as `accessories`).
+    pub compat: Vec<CompatSlotEntry>
+    /// Main inventory slot count (normally `36`).
+    pub main_size: u16
+    /// Armor slot count (normally `4`).
+    pub armor_size: u16
+    /// Offhand slot count (normally `1`).
+    pub offhand_size: u16
+}
+
+/// Creates an empty 41-slot vanilla `InventoryData`.
+pub fn inventory_data_empty() -> InventoryData {
+    InventoryData {
+        items: Vec.filled<GraveItem>(INV_TOTAL_SIZE, grave_item_empty())
+        compat: Vec.new<CompatSlotEntry>()
+        main_size: 36u16
+        armor_size: 4u16
+        offhand_size: 1u16
+    }
+}
+
+/// Deep-clones an `InventoryData`.
+pub fn inventory_data_clone(src: InventoryData) -> InventoryData {
+    let items: Vec<GraveItem> = Vec.with_capacity<GraveItem>(src.items.len())
+    for i in 0u64..src.items.len() {
+        items.push(src.items[i])
+    }
+    let compat: Vec<CompatSlotEntry> = Vec.with_capacity<CompatSlotEntry>(src.compat.len())
+    for i in 0u64..src.compat.len() {
+        compat.push(src.compat[i])
+    }
+    InventoryData {
+        items: move items
+        compat: move compat
+        main_size: src.main_size
+        armor_size: src.armor_size
+        offhand_size: src.offhand_size
+    }
+}
+
+/// Returns `true` when every vanilla, extra, and compat slot is empty.
+@budget(max_heap_allocs: 0)
+pub fn inventory_is_empty(inv: InventoryData) -> bool {
+    for i in 0u64..inv.items.len() {
+        if !stored_is_empty(inv.items[i].stack) {
+            return false
+        }
+    }
+    for i in 0u64..inv.compat.len() {
+        if !stored_is_empty(inv.compat[i].item.stack) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when no non-empty slot has `DropRule.PutInGrave`.
+@budget(max_heap_allocs: 0)
+pub fn inventory_is_grave_empty(inv: InventoryData) -> bool {
+    for i in 0u64..inv.items.len() {
+        if !stored_is_empty(inv.items[i].stack) && inv.items[i].drop_rule == .PutInGrave {
+            return false
+        }
+    }
+    for i in 0u64..inv.compat.len() {
+        if !stored_is_empty(inv.compat[i].item.stack) && inv.compat[i].item.drop_rule == .PutInGrave {
+            return false
+        }
+    }
+    true
+}
+
+/// Counts occupied slots with `DropRule.PutInGrave` (matches upstream `InventoryComponent.graveSize`).
+@budget(max_heap_allocs: 0)
+pub fn inventory_grave_size(inv: InventoryData) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..inv.items.len() {
+        if !stored_is_empty(inv.items[i].stack) && inv.items[i].drop_rule == .PutInGrave {
+            n += 1u32
+        }
+    }
+    for i in 0u64..inv.compat.len() {
+        if !stored_is_empty(inv.compat[i].item.stack) && inv.compat[i].item.drop_rule == .PutInGrave {
+            n += 1u32
+        }
+    }
+    n
+}
+
+/// Stored and original experience points for a grave or respawn record.
+@derive(Copy, Eq)
+pub struct ExpData {
+    /// XP points currently stored to grant/drop.
+    pub stored_xp: i32
+    /// Original total XP points the player held at death.
+    pub original_xp: i32
+}
+
+/// Returns zeroed `ExpData`.
+@budget(max_heap_allocs: 0)
+pub fn exp_data_zero() -> ExpData {
+    ExpData { stored_xp: 0i32, original_xp: 0i32 }
+}
+
+/// One status effect granted on respawn.
+pub struct RespawnEffect {
+    /// Namespaced effect ID (for example `"minecraft:resistance"`).
+    pub effect_name: str
+    /// 1-based effect level (amplifier is `max(0, level - 1)`).
+    pub effect_level: i32
+    /// Duration in ticks.
+    pub effect_time: i32
+    /// Whether to show particle bubbles.
+    pub show_bubbles: bool
+}
+
+/// Clones a `RespawnEffect`.
+pub fn respawn_effect_clone(e: RespawnEffect) -> RespawnEffect {
+    RespawnEffect {
+        effect_name: e.effect_name.clone()
+        effect_level: e.effect_level
+        effect_time: e.effect_time
+        show_bubbles: e.show_bubbles
+    }
+}
+
+/// Pending respawn payload for a dead player (persisted across disconnects and server restarts).
+pub struct RespawnData {
+    /// Player UUID.
+    pub owner_uuid: Uuid128
+    /// Player username at death.
+    pub owner_name: str
+    /// Soulbound (`DropRule.Keep`) inventory to restore on respawn.
+    pub soulbound_inv: InventoryData
+    /// Kept XP to grant on respawn.
+    pub soulbound_xp: i32
+    /// Target HP on respawn (`<= 0` leaves vanilla default).
+    pub reset_hp: i32
+    /// Target hunger on respawn (`< 0` leaves vanilla default).
+    pub reset_hunger: i32
+    /// Target saturation on respawn (`< 0.0` leaves vanilla default).
+    pub reset_saturation: f32
+    /// Status effects to grant on respawn.
+    pub effects: Vec<RespawnEffect>
+    /// Whether a grave block was actually generated for this death.
+    pub grave_generated: bool
+    /// UUID of the generated grave (nil when none).
+    pub grave_id: Uuid128
+}
+
+/// Clones a `RespawnData`.
+pub fn respawn_data_clone(r: RespawnData) -> RespawnData {
+    let effs: Vec<RespawnEffect> = Vec.with_capacity<RespawnEffect>(r.effects.len())
+    for i in 0u64..r.effects.len() {
+        effs.push(respawn_effect_clone(r.effects[i]))
+    }
+    RespawnData {
+        owner_uuid: r.owner_uuid
+        owner_name: r.owner_name.clone()
+        soulbound_inv: inventory_data_clone(r.soulbound_inv)
+        soulbound_xp: r.soulbound_xp
+        reset_hp: r.reset_hp
+        reset_hunger: r.reset_hunger
+        reset_saturation: r.reset_saturation
+        effects: move effs
+        grave_generated: r.grave_generated
+        grave_id: r.grave_id
+    }
+}
+
+/// Complete server-side grave backup and in-world block record.
+pub struct GraveRecord {
+    /// Unique grave UUID.
+    pub grave_id: Uuid128
+    /// Owner player UUID.
+    pub owner_uuid: Uuid128
+    /// Owner player username.
+    pub owner_name: str
+    /// Killer player UUID (nil when not killed by a player).
+    pub killer_uuid: Uuid128
+    /// Numeric Marrow dimension ID (`0` Overworld, `-1` Nether, `1` End, ...).
+    pub dim: i32
+    /// Canonical dimension ID string (for example `"minecraft:overworld"`).
+    pub dim_name: str
+    /// Block position of the grave.
+    pub pos: BlockCoord
+    /// Horizontal facing of the placed grave block.
+    pub facing: Facing
+    /// Whether the grave block was placed waterlogged.
+    pub waterlogged: bool
+    /// Whether a physical `yigd:grave` block is currently expected at `(dim, pos)`.
+    pub block_placed: bool
+    /// Previous blockstate string replaced by the grave (empty = air).
+    pub previous_state: str
+    /// Human-readable death message.
+    pub death_message: str
+    /// Current lifecycle status.
+    pub status: GraveStatus
+    /// Whether non-owners are blocked until robbing timer expires.
+    pub locked: bool
+    /// Creation timestamp (game ticks + UTC calendar time).
+    pub creation_time: TimePoint
+    /// Full captured inventory (all `DropRule`s retained for admin backup restore).
+    pub inventory: InventoryData
+    /// Stored and original XP.
+    pub exp: ExpData
+    /// Whether stored XP has already been granted (prevents double-XP on repeated admin filter restores).
+    pub xp_claimed: bool
+    /// Grace tick counter after placement before external-destruction polling checks the block.
+    pub place_grace_ticks: u8
+}
+
+/// Clones a `GraveRecord`.
+pub fn grave_record_clone(g: GraveRecord) -> GraveRecord {
+    GraveRecord {
+        grave_id: g.grave_id
+        owner_uuid: g.owner_uuid
+        owner_name: g.owner_name.clone()
+        killer_uuid: g.killer_uuid
+        dim: g.dim
+        dim_name: g.dim_name.clone()
+        pos: g.pos
+        facing: g.facing
+        waterlogged: g.waterlogged
+        block_placed: g.block_placed
+        previous_state: g.previous_state.clone()
+        death_message: g.death_message.clone()
+        status: g.status
+        locked: g.locked
+        creation_time: g.creation_time
+        inventory: inventory_data_clone(g.inventory)
+        exp: g.exp
+        xp_claimed: g.xp_claimed
+        place_grace_ticks: g.place_grace_ticks
+    }
+}
+
+/// Returns `true` when `g` has no `PutInGrave` items and no stored XP.
+@budget(max_heap_allocs: 0)
+pub fn grave_is_grave_empty(g: GraveRecord) -> bool {
+    inventory_is_grave_empty(g.inventory) && g.exp.stored_xp <= 0i32
+}
+
+/// Returns `true` when `g` has no items of any `DropRule` and no stored XP.
+@budget(max_heap_allocs: 0)
+pub fn grave_is_empty(g: GraveRecord) -> bool {
+    inventory_is_empty(g.inventory) && g.exp.stored_xp <= 0i32
+}
+
+/// Player-placed decorative (non-death) grave block state.
+pub struct DecoGrave {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Block position.
+    pub pos: BlockCoord
+    /// Horizontal facing.
+    pub facing: Facing
+    /// Optional custom inscription (from renamed `yigd:grave` item).
+    pub text: str
+    /// Optional attached player-head UUID (nil when none).
+    pub skull_uuid: Uuid128
+    /// Optional attached player-head username (empty when none).
+    pub skull_name: str
+}
+
+/// Clones a `DecoGrave`.
+pub fn deco_grave_clone(d: DecoGrave) -> DecoGrave {
+    DecoGrave {
+        dim: d.dim
+        pos: d.pos
+        facing: d.facing
+        text: d.text.clone()
+        skull_uuid: d.skull_uuid
+        skull_name: d.skull_name.clone()
+    }
+}
+
+/// Lightweight client-side 3D render snapshot for one in-world grave (death or decorative).
+pub struct GraveRenderEntry {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Block position.
+    pub pos: BlockCoord
+    /// Horizontal facing.
+    pub facing: Facing
+    /// `true` when this is an unclaimed death grave (eligible for glowing outline).
+    pub unclaimed: bool
+    /// `true` when this grave has a player skull/owner profile.
+    pub has_skull: bool
+    /// Owner/skull UUID (nil when none).
+    pub skull_uuid: Uuid128
+    /// Owner/skull username (empty when none).
+    pub skull_name: str
+    /// Inscription text rendered on the gravestone front face (empty when none).
+    pub text: str
+    /// Cached client-interned `meta_id` for `minecraft:player_head` (`0` = not yet interned / default).
+    pub client_skull_meta: u32
+    /// `true` once we attempted to intern `client_skull_meta` on this client session.
+    pub skull_meta_ready: bool
+}
+
+/// Summary record for `GraveSelectionScreen` (matches upstream `LightGraveData`).
+pub struct LightGraveData {
+    /// Grave UUID.
+    pub id: Uuid128
+    /// Number of occupied `PutInGrave` slots.
+    pub item_count: u32
+    /// Grave block position.
+    pub pos: BlockCoord
+    /// Stored XP points.
+    pub xp_points: i32
+    /// Canonical dimension ID (for example `"minecraft:overworld"`).
+    pub dim_name: str
+    /// Death message.
+    pub death_message: str
+    /// Lifecycle status.
+    pub status: GraveStatus
+    /// Whether the grave is locked.
+    pub locked: bool
+    /// Creation timestamp.
+    pub creation_time: TimePoint
+}
+
+/// Builds a `LightGraveData` from a `GraveRecord`.
+pub fn grave_to_light(g: GraveRecord) -> LightGraveData {
+    LightGraveData {
+        id: g.grave_id
+        item_count: inventory_grave_size(g.inventory)
+        pos: g.pos
+        xp_points: g.exp.stored_xp
+        dim_name: g.dim_name.clone()
+        death_message: g.death_message.clone()
+        status: g.status
+        locked: g.locked
+        creation_time: g.creation_time
+    }
+}
+
+/// Summary record for `PlayerSelectionScreen` (matches upstream `LightPlayerData`).
+pub struct LightPlayerData {
+    /// Player UUID.
+    pub uuid: Uuid128
+    /// Player username.
+    pub name: str
+    /// Total backed-up graves.
+    pub grave_count: u32
+    /// Unclaimed grave count.
+    pub unclaimed_count: u32
+    /// Destroyed grave count.
+    pub destroyed_count: u32
+}
+
+/// Player identity entry used in whitelist/blacklist.
+pub struct PlayerEntry {
+    /// Player UUID.
+    pub uuid: Uuid128
+    /// Last known username.
+    pub name: str
+}
+
+/// Queued robbery notification for an offline grave owner.
+pub struct PendingRobbery {
+    /// Victim (grave owner) UUID.
+    pub owner_uuid: Uuid128
+    /// Robber username.
+    pub robber_name: str
+}
+
+/// Per-player synced claim/rob layout priority override.
+@derive(Copy, Eq)
+pub struct PlayerPriority {
+    /// Player UUID.
+    pub uuid: Uuid128
+    /// Claim priority for own graves.
+    pub claim: ClaimPriority
+    /// Claim priority when robbing others' graves.
+    pub rob: ClaimPriority
+}
+
+/// Session-only last grounded position for `generateOnLastGroundPos`.
+@derive(Copy, Eq)
+pub struct LastGroundPos {
+    /// Player entity ID.
+    pub player_id: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Last grounded X.
+    pub x: f64
+    /// Last grounded Y.
+    pub y: f64
+    /// Last grounded Z.
+    pub z: f64
+}
+
+/// Session-only per-player `NetC2s` sliding-window rate limiter.
+@derive(Copy, Eq)
+pub struct RateBucket {
+    /// Player entity ID.
+    pub player_id: u32
+    /// Window start server tick.
+    pub window_tick: u64
+    /// Packets accepted in the current 20-tick window.
+    pub count: u16
+}
+
+/// Session-only per-player Death Scroll cooldown entry.
+@derive(Copy, Eq)
+pub struct ScrollCooldown {
+    /// Player UUID.
+    pub uuid: Uuid128
+    /// Server tick when the scroll becomes usable again.
+    pub ready_tick: u64
+}
+
+/// One graveyard coordinate entry from `data/yigd/custom/graveyard.json`.
+pub struct GraveyardLoc {
+    /// Block position.
+    pub pos: BlockCoord
+    /// Optional player-name filter (empty = any player).
+    pub for_player: str
+    /// Optional forced facing.
+    pub facing: Option<Facing>
+}
+
+/// Parsed `data/yigd/custom/graveyard.json`.
+pub struct GraveyardData {
+    /// Whether two coordinates expand into an axis-aligned box.
+    pub point2point: bool
+    /// Target dimension ID string.
+    pub dimension: str
+    /// Whether to pick the closest free plot instead of the first.
+    pub use_closest: bool
+    /// Candidate plot coordinates.
+    pub locations: Vec<GraveyardLoc>
+}
+
+/// Returns an empty `GraveyardData`.
+pub fn graveyard_empty() -> GraveyardData {
+    GraveyardData {
+        point2point: false
+        dimension: "minecraft:overworld"
+        use_closest: false
+        locations: Vec.new<GraveyardLoc>()
+    }
+}
+
+/// One region override from `data/yigd/custom/grave_areas.json`.
+pub struct OverrideArea {
+    /// Dimension ID string.
+    pub world_id: str
+    /// First corner.
+    pub from: BlockCoord
+    /// Second corner.
+    pub to: BlockCoord
+    /// Drop rule applied inside the region.
+    pub drop_rule: DropRule
+    /// When `true`, also require `pos.y` to lie between `from.y` and `to.y`.
+    pub y_dependent: bool
+}
+
+/// Parsed `data/yigd/custom/grave_areas.json`.
+pub struct GraveOverrideAreas {
+    /// Default drop rule outside all override areas.
+    pub default_drop_rule: DropRule
+    /// Configured override areas.
+    pub areas: Vec<OverrideArea>
+}
+
+/// Returns default `GraveOverrideAreas` (`PUT_IN_GRAVE`, no regions).
+pub fn override_areas_default() -> GraveOverrideAreas {
+    GraveOverrideAreas {
+        default_drop_rule: .PutInGrave
+        areas: Vec.new<OverrideArea>()
+    }
+}
+
+/// Persistent server-side `DeathInfoManager` equivalent.
+pub struct DeathInfoStore {
+    /// All backed-up graves in chronological insertion order (oldest first, newest last).
+    pub graves: Vec<GraveRecord>
+    /// Pending respawn payloads (at most one per player UUID).
+    pub respawns: Vec<RespawnData>
+    /// Player-placed decorative graves.
+    pub deco_graves: Vec<DecoGrave>
+    /// Whitelist or blacklist mode (default `Blacklist`).
+    pub list_mode: ListMode
+    /// Players in the whitelist/blacklist.
+    pub affected_players: Vec<PlayerEntry>
+    /// Pending robbery notifications for offline owners.
+    pub pending_robberies: Vec<PendingRobbery>
+    /// Per-player claim/rob priority overrides.
+    pub priorities: Vec<PlayerPriority>
+    /// Monotonic counter mixed into generated grave UUIDs.
+    pub next_seq: u64
+}
+
+/// Creates an empty `DeathInfoStore`.
+pub fn death_store_new() -> DeathInfoStore {
+    DeathInfoStore {
+        graves: Vec.new<GraveRecord>()
+        respawns: Vec.new<RespawnData>()
+        deco_graves: Vec.new<DecoGrave>()
+        list_mode: .Blacklist
+        affected_players: Vec.new<PlayerEntry>()
+        pending_robberies: Vec.new<PendingRobbery>()
+        priorities: Vec.new<PlayerPriority>()
+        next_seq: 1u64
+    }
+}
+
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 character boundary.
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut: u64 = s.floor_char_boundary(max_bytes)
+    s[0u64..cut].clone()
+}
+
+/// ASCII case-insensitive equality check (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        let la: u8 = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+/// ASCII case-insensitive substring check (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn ascii_contains_ignore_case(hay: str, needle: str) -> bool {
+    let nl: u64 = needle.len()
+    if nl == 0u64 {
+        return true
+    }
+    let hl: u64 = hay.len()
+    if nl > hl {
+        return false
+    }
+    let limit: u64 = hl - nl
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < nl {
+            let ca: u8 = hay.byte(i + j)
+            let cb: u8 = needle.byte(j)
+            let la: u8 = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+            let lb: u8 = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+            if la != lb {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns a canonical dimension name fallback when `WorldRead.dimension_name` is unavailable.
+pub fn default_dim_name(dim: i32) -> str {
+    if dim == 0i32 { "minecraft:overworld" }
+    else if dim == -1i32 { "minecraft:the_nether" }
+    else if dim == 1i32 { "minecraft:the_end" }
+    else { "minecraft:dim_$dim" }
+}

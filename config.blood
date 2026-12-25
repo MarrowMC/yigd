@@ -1,0 +1,1605 @@
+namespace yigd
+
+// Complete configuration matching upstream `YigdConfig` (v2.4.18), persisted via
+// `marrow.Save.cfg_get` / `cfg_set` (`config/yigd.bcfg`), plus pure-Blood JSON
+// parsers for `data/yigd/custom/graveyard.json` and `data/yigd/custom/grave_areas.json`.
+
+/// String-to-int map entry (used for `minimumGraveYLevel`).
+pub struct DimIntEntry {
+    /// Dimension ID (or `"misc"` fallback).
+    pub key: str
+    /// Configured integer value.
+    pub value: i32
+}
+
+/// String-to-string map entry (used for `blockUnderGrave.blockInDimensions`).
+pub struct DimStrEntry {
+    /// Dimension ID (or `"misc"` fallback).
+    pub key: str
+    /// Configured block ID.
+    pub value: str
+}
+
+/// Extra item granted to every player on respawn (`respawnConfig.extraItemDrops`).
+pub struct ExtraItemDrop {
+    /// Namespaced item ID.
+    pub item_id: str
+    /// Stack count (`1..=99`).
+    pub count: i32
+    /// Optional raw SNBT string (stored for config parity; full `TagParser` tracked in `GAP-YIGD-07`).
+    pub item_nbt: str
+}
+
+/// `inventoryConfig.itemLoss` section.
+@derive(Copy, Eq)
+pub struct ItemLossConfig {
+    /// Enable random item loss on death.
+    pub enabled: bool
+    /// Lose entire stacks instead of single items.
+    pub affect_stacks: bool
+    /// Interpret `loss_range_from..=loss_range_to` as percentages (`0..=100`).
+    pub use_percent_range: bool
+    /// Lower bound of items/stacks rolled for loss.
+    pub loss_range_from: i32
+    /// Upper bound of items/stacks rolled for loss.
+    pub loss_range_to: i32
+    /// Weight slot selection by stack count.
+    pub weighted_selection: bool
+    /// Drop rule assigned to lost items (default `DESTROY`).
+    pub loss_drop_rule: DropRule
+    /// Per-roll percentage chance (`0..=100`) of losing an item.
+    pub percent_chance_of_loss: i32
+    /// Allow item loss to affect `KEEP` (soulbound) items.
+    pub can_lose_soulbound: bool
+    /// Include modded inventories (such as `accessories`) in item loss.
+    pub include_modded_inventories: bool
+}
+
+/// `inventoryConfig` section.
+pub struct InventoryConfig {
+    /// Add the deceased player's head (`minecraft:player_head`) on death.
+    pub drop_player_head: bool
+    /// Random item loss settings.
+    pub item_loss: ItemLossConfig
+    /// Decrement (or remove at level 1) `yigd:soulbound` on death.
+    pub lose_soulbound_level_on_death: bool
+    /// Slot indices (`0..=40`) always destroyed on death.
+    pub vanishing_slots: Vec<i32>
+    /// Slot indices (`0..=40`) always kept on death.
+    pub soulbound_slots: Vec<i32>
+    /// Slot indices (`0..=40`) always dropped on the ground on death.
+    pub drop_on_ground_slots: Vec<i32>
+}
+
+/// `expConfig` section.
+@derive(Copy, Eq)
+pub struct ExpConfig {
+    /// XP drop calculation strategy.
+    pub drop_behaviour: ExpDropBehaviour
+    /// Percentage (`0..=100`) of total XP dropped/stored.
+    pub drop_percentage: i32
+    /// Percentage (`0..=100`) of total XP kept on respawn.
+    pub keep_percentage: i32
+}
+
+/// `graveConfig.retrieveMethods` section.
+@derive(Copy, Eq)
+pub struct RetrieveMethods {
+    /// Claim by right-clicking the grave.
+    pub on_click: bool
+    /// Claim by breaking the grave.
+    pub on_break: bool
+    /// Claim by sneaking while standing on the grave.
+    pub on_sneak: bool
+    /// Claim by standing on the grave.
+    pub on_stand: bool
+}
+
+/// `graveConfig.graveRobbing` section.
+@derive(Copy, Eq)
+pub struct GraveRobbingConfig {
+    /// Allow non-owners to rob locked graves after the timer.
+    pub enabled: bool
+    /// Allow the killer player to bypass the robbing wait timer.
+    pub killer_skip_wait_time: bool
+    /// Wait duration before a locked grave can be robbed.
+    pub after_time: i32
+    /// Unit for `after_time`.
+    pub time_unit: TimeUnitCfg
+    /// Slot layout priority when robbing another player's grave.
+    pub rob_priority: ClaimPriority
+    /// Notify the owner when their grave is robbed (queued if offline).
+    pub notify_when_robbed: bool
+    /// Include the robber's username in the notification.
+    pub tell_who_robbed: bool
+}
+
+/// `graveConfig.graveTimeout` section.
+@derive(Copy, Eq)
+pub struct GraveTimeoutConfig {
+    /// Expire unclaimed graves after `after_time`.
+    pub enabled: bool
+    /// Lifetime duration before timeout.
+    pub after_time: i32
+    /// Unit for `after_time`.
+    pub time_unit: TimeUnitCfg
+    /// Drop grave contents on the ground when it times out.
+    pub drop_contents_on_timeout: bool
+}
+
+/// `graveConfig.persistentGraves` section.
+@derive(Copy, Eq)
+pub struct PersistentGravesConfig {
+    /// Keep the grave block in-world after claiming as a readable memorial.
+    pub enabled: bool
+    /// Show the in-game death day when inspecting a claimed grave.
+    pub show_death_day: bool
+    /// Show the real-world UTC death date/time when inspecting a claimed grave.
+    pub show_death_irl_time: bool
+    /// Format hours as 12-hour AM/PM instead of 24-hour.
+    pub use_am_pm: bool
+}
+
+/// `graveConfig.randomSpawn` section (spawning arbitrary vanilla NBT entities requires `GAP-YIGD-07`).
+pub struct RandomSpawnConfig {
+    /// Percentage chance (`0..=100`) to spawn an entity on claim.
+    pub percent_spawn_chance: i32
+    /// Entity type ID (default `"minecraft:zombie"`).
+    pub spawn_entity: str
+    /// Entity SNBT template supporting `${owner.name}`, `${owner.uuid}`, `${looter.name}`, `${looter.uuid}`.
+    pub spawn_nbt: str
+}
+
+/// `graveConfig.generationMaxDistance` Manhattan search radii.
+@derive(Copy, Eq)
+pub struct RangeConfig {
+    /// Max X offset (`0..=16`).
+    pub x: i32
+    /// Max Y offset (`0..=16`).
+    pub y: i32
+    /// Max Z offset (`0..=16`).
+    pub z: i32
+}
+
+/// `graveConfig.blockUnderGrave` section.
+pub struct BlockUnderGraveConfig {
+    /// Place a supporting block below a floating/replaceable grave.
+    pub enabled: bool
+    /// Per-dimension supporting block IDs (with `"misc"` fallback).
+    pub block_in_dimensions: Vec<DimStrEntry>
+    /// Allow placing the support block in other players' claims (compat parity).
+    pub generate_on_protected_land: bool
+    /// Allow placing the support block in the owner's own claim (compat parity).
+    pub generate_in_own_claim: bool
+}
+
+/// `graveConfig` section.
+pub struct GraveConfig {
+    /// Master toggle for generating graves.
+    pub enabled: bool
+    /// Store `PUT_IN_GRAVE` items inside the grave (else drop on ground).
+    pub store_items: bool
+    /// Store XP inside the grave (else drop as XP orbs; see `GAP-YIGD-03`).
+    pub store_xp: bool
+    /// Send the player their grave coordinates on respawn.
+    pub inform_grave_location: bool
+    /// Require and consume `required_item_count` of `required_item` to create a grave.
+    pub require_item: bool
+    /// Required item ID when `require_item` is `true`.
+    pub required_item: str
+    /// Required item count when `require_item` is `true`.
+    pub required_item_count: i32
+    /// Require holding a `#minecraft:shovels` item to claim a grave.
+    pub require_shovel_to_loot: bool
+    /// Enabled retrieval methods.
+    pub retrieve_methods: RetrieveMethods
+    /// Merge matching stackable items when retrieving a grave.
+    pub merge_stacks_on_retrieve: bool
+    /// Put retrieved items in inventory or drop them on the ground.
+    pub drop_on_retrieve: DropType
+    /// Also give/drop a `yigd:grave` block item when claimed.
+    pub drop_grave_block: bool
+    /// Generate a grave even when it holds no items and no XP.
+    pub generate_empty_graves: bool
+    /// Bypass dedicated-server spawn protection for graves (see `GAP-YIGD-10`).
+    pub override_spawn_protection: bool
+    /// Default slot layout priority when claiming own grave.
+    pub claim_priority: ClaimPriority
+    /// Grave robbing settings.
+    pub grave_robbing: GraveRobbingConfig
+    /// Grave timeout settings.
+    pub grave_timeout: GraveTimeoutConfig
+    /// Respect Curse of Binding when merging armor slots.
+    pub treat_binding_curse: bool
+    /// Clamp void deaths up to `minimum_grave_y_level` instead of skipping generation.
+    pub generate_grave_in_void: bool
+    /// Per-dimension minimum grave Y coordinate (with `"misc"` fallback).
+    pub minimum_grave_y_level: Vec<DimIntEntry>
+    /// Clamp grave placement inside the dimension world border (see `GAP-YIGD-06`).
+    pub generate_only_within_border: bool
+    /// Damage type IDs or `msgId`s that skip grave generation.
+    pub ignored_death_types: Vec<str>
+    /// Allow players to lock/unlock their own graves.
+    pub unlockable: bool
+    /// Optional random entity spawn on claim.
+    pub random_spawn: RandomSpawnConfig
+    /// Use the player's last grounded position instead of exact death position.
+    pub generate_on_last_ground_pos: bool
+    /// Scan downward to rest the grave on the first non-replaceable block.
+    pub try_generate_on_ground: bool
+    /// Manhattan search radius for safe placement.
+    pub generation_max_distance: RangeConfig
+    /// Prefer `#yigd:replace_soft_whitelist` blocks on pass 0.
+    pub use_soft_block_whitelist: bool
+    /// Reject `#yigd:keep_strict_blacklist` blocks on pass 1.
+    pub use_strict_block_blacklist: bool
+    /// Restore the replaced blockstate when a grave is claimed (unless in `#yigd:replace_grave_blacklist`).
+    pub replace_old_when_claimed: bool
+    /// Drop stored items if a grave block is unexpectedly destroyed.
+    pub drop_items_if_destroyed: bool
+    /// Notify the owner if a grave block is unexpectedly destroyed.
+    pub notify_owner_if_destroyed: bool
+    /// Persistent memorial grave settings.
+    pub persistent_graves: PersistentGravesConfig
+    /// Dimensions where graves will not generate.
+    pub dimension_blacklist: Vec<str>
+    /// Supporting block placed under floating graves.
+    pub block_under_grave: BlockUnderGraveConfig
+    /// Broadcast a disconnecting player's unclaimed grave coordinates.
+    pub sell_out_offline_people: bool
+    /// Maximum backed-up graves retained per player.
+    pub max_backups_per_person: i32
+    /// Drop contents of the oldest evicted unclaimed grave when exceeding `max_backups_per_person`.
+    pub drop_from_oldest_when_deleted: bool
+}
+
+/// `respawnConfig` section.
+pub struct RespawnConfig {
+    /// Status effects applied on respawn.
+    pub respawn_effects: Vec<RespawnEffect>
+    /// Health on respawn (`<= 0` = vanilla default).
+    pub respawn_health: i32
+    /// If `false`, preserve hunger level from death.
+    pub reset_hunger: bool
+    /// Hunger on respawn when `reset_hunger` is `true` (`< 0` = vanilla default).
+    pub respawn_hunger: i32
+    /// If `false`, preserve saturation level from death.
+    pub reset_saturation: bool
+    /// Saturation on respawn when `reset_saturation` is `true` (`< 0` = vanilla default).
+    pub respawn_saturation: f32
+    /// Extra items given on respawn.
+    pub extra_item_drops: Vec<ExtraItemDrop>
+    /// Do not force soulbound Curse of Binding armor back into armor slots on respawn.
+    pub treat_binding_curse: bool
+}
+
+/// `compatConfig` section.
+@derive(Copy, Eq)
+pub struct CompatConfig {
+    /// Enable claim/protection API compatibility.
+    pub enable_protection_api_compat: bool
+    /// Default drop rule inside another player's claim.
+    pub standard_drop_rule_in_claim: DropRule
+    /// Default drop rule inside the player's own claim.
+    pub standard_drop_rule_in_own_claim: DropRule
+    /// Enable `MarrowMC/accessories` (`accessories.api.v1`) compatibility.
+    pub enable_accessories_compat: bool
+    /// Default drop rule for `accessories` slots.
+    pub default_accessories_drop_rule: DropRule
+    /// Enable LevelZ compatibility (config parity; no Marrow port yet).
+    pub enable_levelz_compat: bool
+    /// Default drop rule for LevelZ.
+    pub default_levelz_drop_rule: DropRule
+    /// Enable Traveler's Backpack compatibility (config parity; no Marrow port yet).
+    pub enable_travelers_backpack_compat: bool
+    /// Default drop rule for Traveler's Backpack.
+    pub default_travelers_backpack_drop_rule: DropRule
+    /// Enable Trinkets compatibility (config parity; superseded by `accessories` on Marrow).
+    pub enable_trinkets_compat: bool
+    /// Default drop rule for Trinkets.
+    pub default_trinkets_drop_rule: DropRule
+}
+
+/// `commandConfig` section.
+pub struct CommandConfig {
+    /// Root command literal (default `"yigd"`).
+    pub main_command: str
+    /// Base permission level (`0..=4`).
+    pub base_permission_level: u8
+    /// `/yigd latest` permission level (`0..=4`).
+    pub view_latest_permission_level: u8
+    /// `/yigd` and `/yigd grave` (self) permission level (`0..=4`).
+    pub view_self_permission_level: u8
+    /// `/yigd grave <player>` permission level (`0..=4`).
+    pub view_user_permission_level: u8
+    /// `/yigd moderate` permission level (`0..=4`).
+    pub view_all_permission_level: u8
+    /// `/yigd restore` and GUI restore permission level (`0..=4`).
+    pub restore_permission_level: u8
+    /// `/yigd rob` and GUI rob permission level (`0..=4`).
+    pub rob_permission_level: u8
+    /// `/yigd whitelist` permission level (`0..=4`).
+    pub whitelist_permission_level: u8
+    /// `/yigd delete` and GUI delete permission level (`0..=4`).
+    pub delete_permission_level: u8
+    /// Lock/unlock own grave permission level (`0..=4`).
+    pub unlock_permission_level: u8
+}
+
+/// `graveRendering` client-only section.
+@derive(Copy, Eq)
+pub struct GraveRenderingConfig {
+    /// Enable dynamic 3D skull, text, and outline rendering.
+    pub use_custom_feature_renderer: bool
+    /// Render the owner's/attached player head on the grave.
+    pub use_skull_renderer: bool
+    /// Render the owner's name / custom epitaph text on the gravestone front face.
+    pub use_text_renderer: bool
+    /// Adapt the grave's ground slab to the block beneath it (see `GAP-YIGD-09`).
+    pub adapt_renderer: bool
+    /// Render a glowing through-wall outline around nearby unclaimed graves.
+    pub use_glowing_effect: bool
+    /// Maximum distance in blocks for the glowing outline.
+    pub glowing_distance: i32
+}
+
+/// `extraFeatures.deathSightEnchant` section.
+@derive(Copy, Eq)
+pub struct DeathSightConfig {
+    /// Enable `yigd:death_sight` enchantment behavior.
+    pub enabled: bool
+    /// Highlight range in blocks when wearing a Death Sight helmet.
+    pub range: f64
+    /// Which graves are highlighted by Death Sight.
+    pub targets: DeathSightTarget
+}
+
+/// `extraFeatures.graveKeys` section.
+@derive(Copy, Eq)
+pub struct GraveKeyConfig {
+    /// Enable Grave Key functionality.
+    pub enabled: bool
+    /// Allow sneak-right-click to rebind a key to the latest unclaimed grave.
+    pub rebindable: bool
+    /// Require a matching Grave Key to claim any grave.
+    pub required: bool
+    /// Give a bound Grave Key on respawn.
+    pub receive_on_respawn: bool
+    /// Allow requesting a bound Grave Key from `GraveOverviewScreen`.
+    pub obtainable_from_gui: bool
+    /// Key matching rule.
+    pub targeting: KeyTargeting
+}
+
+/// `extraFeatures.deathScroll` section.
+@derive(Copy, Eq)
+pub struct ScrollConfig {
+    /// Enable Death Scroll functionality.
+    pub enabled: bool
+    /// Allow sneak-right-click to rebind a scroll to the latest unclaimed grave.
+    pub rebindable: bool
+    /// Give a bound Death Scroll on respawn.
+    pub receive_on_respawn: bool
+    /// Action performed on right-click.
+    pub click_function: ScrollClickFn
+    /// Consume 1 scroll on successful use.
+    pub consume_on_use: bool
+    /// Charge time in ticks (runtime dynamic hold animation tracked in `GAP-YIGD-08`).
+    pub use_time: i32
+    /// Cooldown in ticks between uses (server-enforced; vanilla HUD sweep tracked in `GAP-YIGD-08`).
+    pub use_cooldown: i32
+}
+
+/// `extraFeatures.graveCompass` section.
+@derive(Copy, Eq)
+pub struct GraveCompassConfig {
+    /// Give a Grave Compass on respawn pointing to the latest grave.
+    pub receive_on_respawn: bool
+    /// Consume the linked Grave Compass when its grave is claimed.
+    pub consume_on_use: bool
+    /// Remove a linked Grave Compass once its grave is no longer unclaimed.
+    pub delete_when_unlinked: bool
+    /// Allow creating a Grave Compass from `GraveOverviewScreen` while holding a `recovery_compass`.
+    pub clone_recovery_compass_with_gui: bool
+    /// Dynamically point to the closest unclaimed grave instead of one linked grave.
+    pub point_to_closest: CompassTarget
+}
+
+/// `extraFeatures` section.
+@derive(Copy, Eq)
+pub struct ExtraFeaturesConfig {
+    /// Enable `yigd:soulbound` enchantment behavior.
+    pub enable_soulbound: bool
+    /// Death Sight enchantment settings.
+    pub death_sight: DeathSightConfig
+    /// Grave Key settings.
+    pub grave_keys: GraveKeyConfig
+    /// Death Scroll settings.
+    pub death_scroll: ScrollConfig
+    /// Grave Compass settings.
+    pub grave_compass: GraveCompassConfig
+}
+
+/// Complete `yigd` configuration matching upstream `YigdConfig`.
+pub struct Config {
+    /// Inventory & drop-rule settings.
+    pub inventory: InventoryConfig
+    /// Experience settings.
+    pub exp: ExpConfig
+    /// Grave generation, claiming, robbing, and timeout settings.
+    pub grave: GraveConfig
+    /// Respawn vitals, effects, and extra-item settings.
+    pub respawn: RespawnConfig
+    /// Cross-mod compatibility settings.
+    pub compat: CompatConfig
+    /// Command literal and permission levels.
+    pub command: CommandConfig
+    /// Client-only 3D rendering settings.
+    pub rendering: GraveRenderingConfig
+    /// Optional extra items and enchantments.
+    pub extra: ExtraFeaturesConfig
+}
+
+/// Returns the exact upstream `YigdConfig` default values.
+pub fn config_default() -> Config {
+    let min_y: Vec<DimIntEntry> = Vec.with_capacity<DimIntEntry>(4u64)
+    min_y.push(DimIntEntry { key: "minecraft:overworld", value: -60i32 })
+    min_y.push(DimIntEntry { key: "minecraft:the_nether", value: 3i32 })
+    min_y.push(DimIntEntry { key: "minecraft:the_end", value: 3i32 })
+    min_y.push(DimIntEntry { key: "misc", value: 3i32 })
+
+    let under: Vec<DimStrEntry> = Vec.with_capacity<DimStrEntry>(4u64)
+    under.push(DimStrEntry { key: "minecraft:overworld", value: "minecraft:cobblestone" })
+    under.push(DimStrEntry { key: "minecraft:the_nether", value: "minecraft:soul_soil" })
+    under.push(DimStrEntry { key: "minecraft:the_end", value: "minecraft:end_stone" })
+    under.push(DimStrEntry { key: "misc", value: "minecraft:dirt" })
+
+    Config {
+        inventory: InventoryConfig {
+            drop_player_head: false
+            item_loss: ItemLossConfig {
+                enabled: false
+                affect_stacks: false
+                use_percent_range: true
+                loss_range_from: 0i32
+                loss_range_to: 100i32
+                weighted_selection: true
+                loss_drop_rule: .Destroy
+                percent_chance_of_loss: 50i32
+                can_lose_soulbound: false
+                include_modded_inventories: true
+            }
+            lose_soulbound_level_on_death: false
+            vanishing_slots: Vec.new<i32>()
+            soulbound_slots: Vec.new<i32>()
+            drop_on_ground_slots: Vec.new<i32>()
+        }
+        exp: ExpConfig {
+            drop_behaviour: .BestOfBoth
+            drop_percentage: 0i32
+            keep_percentage: 0i32
+        }
+        grave: GraveConfig {
+            enabled: true
+            store_items: true
+            store_xp: true
+            inform_grave_location: true
+            require_item: false
+            required_item: "yigd:grave"
+            required_item_count: 1i32
+            require_shovel_to_loot: false
+            retrieve_methods: RetrieveMethods {
+                on_click: true
+                on_break: false
+                on_sneak: false
+                on_stand: false
+            }
+            merge_stacks_on_retrieve: true
+            drop_on_retrieve: .InInventory
+            drop_grave_block: false
+            generate_empty_graves: false
+            override_spawn_protection: true
+            claim_priority: .Grave
+            grave_robbing: GraveRobbingConfig {
+                enabled: true
+                killer_skip_wait_time: false
+                after_time: 1i32
+                time_unit: .Hours
+                rob_priority: .Inventory
+                notify_when_robbed: true
+                tell_who_robbed: true
+            }
+            grave_timeout: GraveTimeoutConfig {
+                enabled: false
+                after_time: 5i32
+                time_unit: .Hours
+                drop_contents_on_timeout: true
+            }
+            treat_binding_curse: true
+            generate_grave_in_void: true
+            minimum_grave_y_level: move min_y
+            generate_only_within_border: true
+            ignored_death_types: Vec.new<str>()
+            unlockable: true
+            random_spawn: RandomSpawnConfig {
+                percent_spawn_chance: 0i32
+                spawn_entity: "minecraft:zombie"
+                spawn_nbt: r#"{equipment:{head:{id:"minecraft:player_head",components:{"minecraft:profile":{name:"${owner.name}",id:${owner.uuid}}}}}}"#
+            }
+            generate_on_last_ground_pos: false
+            try_generate_on_ground: false
+            generation_max_distance: RangeConfig { x: 5i32, y: 5i32, z: 5i32 }
+            use_soft_block_whitelist: false
+            use_strict_block_blacklist: true
+            replace_old_when_claimed: true
+            drop_items_if_destroyed: false
+            notify_owner_if_destroyed: true
+            persistent_graves: PersistentGravesConfig {
+                enabled: false
+                show_death_day: true
+                show_death_irl_time: true
+                use_am_pm: true
+            }
+            dimension_blacklist: Vec.new<str>()
+            block_under_grave: BlockUnderGraveConfig {
+                enabled: true
+                block_in_dimensions: move under
+                generate_on_protected_land: false
+                generate_in_own_claim: true
+            }
+            sell_out_offline_people: false
+            max_backups_per_person: 100i32
+            drop_from_oldest_when_deleted: true
+        }
+        respawn: RespawnConfig {
+            respawn_effects: Vec.new<RespawnEffect>()
+            respawn_health: -1i32
+            reset_hunger: true
+            respawn_hunger: -1i32
+            reset_saturation: true
+            respawn_saturation: -1.0f32
+            extra_item_drops: Vec.new<ExtraItemDrop>()
+            treat_binding_curse: true
+        }
+        compat: CompatConfig {
+            enable_protection_api_compat: true
+            standard_drop_rule_in_claim: .Drop
+            standard_drop_rule_in_own_claim: .PutInGrave
+            enable_accessories_compat: true
+            default_accessories_drop_rule: .PutInGrave
+            enable_levelz_compat: true
+            default_levelz_drop_rule: .PutInGrave
+            enable_travelers_backpack_compat: true
+            default_travelers_backpack_drop_rule: .PutInGrave
+            enable_trinkets_compat: true
+            default_trinkets_drop_rule: .PutInGrave
+        }
+        command: CommandConfig {
+            main_command: "yigd"
+            base_permission_level: 0u8
+            view_latest_permission_level: 0u8
+            view_self_permission_level: 0u8
+            view_user_permission_level: 2u8
+            view_all_permission_level: 2u8
+            restore_permission_level: 2u8
+            rob_permission_level: 2u8
+            whitelist_permission_level: 3u8
+            delete_permission_level: 3u8
+            unlock_permission_level: 0u8
+        }
+        rendering: GraveRenderingConfig {
+            use_custom_feature_renderer: true
+            use_skull_renderer: true
+            use_text_renderer: true
+            adapt_renderer: false
+            use_glowing_effect: true
+            glowing_distance: 15i32
+        }
+        extra: ExtraFeaturesConfig {
+            enable_soulbound: true
+            death_sight: DeathSightConfig {
+                enabled: false
+                range: 64.0f64
+                targets: .PlayerGraves
+            }
+            grave_keys: GraveKeyConfig {
+                enabled: false
+                rebindable: true
+                required: true
+                receive_on_respawn: true
+                obtainable_from_gui: false
+                targeting: .PlayerGrave
+            }
+            death_scroll: ScrollConfig {
+                enabled: false
+                rebindable: false
+                receive_on_respawn: false
+                click_function: .ViewContents
+                consume_on_use: false
+                use_time: 0i32
+                use_cooldown: 0i32
+            }
+            grave_compass: GraveCompassConfig {
+                receive_on_respawn: false
+                consume_on_use: true
+                delete_when_unlinked: true
+                clone_recovery_compass_with_gui: false
+                point_to_closest: .Disabled
+            }
+        }
+    }
+}
+
+priv fn clone_i32_vec(src: Vec<i32>) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity<i32>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(src.len())
+    for i in 0u64..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+/// Deep-clones a `Config`.
+pub fn config_clone(c: Config) -> Config {
+    let min_y: Vec<DimIntEntry> = Vec.with_capacity<DimIntEntry>(c.grave.minimum_grave_y_level.len())
+    for i in 0u64..c.grave.minimum_grave_y_level.len() {
+        min_y.push(DimIntEntry {
+            key: c.grave.minimum_grave_y_level[i].key.clone()
+            value: c.grave.minimum_grave_y_level[i].value
+        })
+    }
+    let under: Vec<DimStrEntry> = Vec.with_capacity<DimStrEntry>(c.grave.block_under_grave.block_in_dimensions.len())
+    for i in 0u64..c.grave.block_under_grave.block_in_dimensions.len() {
+        under.push(DimStrEntry {
+            key: c.grave.block_under_grave.block_in_dimensions[i].key.clone()
+            value: c.grave.block_under_grave.block_in_dimensions[i].value.clone()
+        })
+    }
+    let effs: Vec<RespawnEffect> = Vec.with_capacity<RespawnEffect>(c.respawn.respawn_effects.len())
+    for i in 0u64..c.respawn.respawn_effects.len() {
+        effs.push(respawn_effect_clone(c.respawn.respawn_effects[i]))
+    }
+    let drops: Vec<ExtraItemDrop> = Vec.with_capacity<ExtraItemDrop>(c.respawn.extra_item_drops.len())
+    for i in 0u64..c.respawn.extra_item_drops.len() {
+        drops.push(ExtraItemDrop {
+            item_id: c.respawn.extra_item_drops[i].item_id.clone()
+            count: c.respawn.extra_item_drops[i].count
+            item_nbt: c.respawn.extra_item_drops[i].item_nbt.clone()
+        })
+    }
+    Config {
+        inventory: InventoryConfig {
+            drop_player_head: c.inventory.drop_player_head
+            item_loss: c.inventory.item_loss
+            lose_soulbound_level_on_death: c.inventory.lose_soulbound_level_on_death
+            vanishing_slots: clone_i32_vec(c.inventory.vanishing_slots)
+            soulbound_slots: clone_i32_vec(c.inventory.soulbound_slots)
+            drop_on_ground_slots: clone_i32_vec(c.inventory.drop_on_ground_slots)
+        }
+        exp: c.exp
+        grave: GraveConfig {
+            enabled: c.grave.enabled
+            store_items: c.grave.store_items
+            store_xp: c.grave.store_xp
+            inform_grave_location: c.grave.inform_grave_location
+            require_item: c.grave.require_item
+            required_item: c.grave.required_item.clone()
+            required_item_count: c.grave.required_item_count
+            require_shovel_to_loot: c.grave.require_shovel_to_loot
+            retrieve_methods: c.grave.retrieve_methods
+            merge_stacks_on_retrieve: c.grave.merge_stacks_on_retrieve
+            drop_on_retrieve: c.grave.drop_on_retrieve
+            drop_grave_block: c.grave.drop_grave_block
+            generate_empty_graves: c.grave.generate_empty_graves
+            override_spawn_protection: c.grave.override_spawn_protection
+            claim_priority: c.grave.claim_priority
+            grave_robbing: c.grave.grave_robbing
+            grave_timeout: c.grave.grave_timeout
+            treat_binding_curse: c.grave.treat_binding_curse
+            generate_grave_in_void: c.grave.generate_grave_in_void
+            minimum_grave_y_level: move min_y
+            generate_only_within_border: c.grave.generate_only_within_border
+            ignored_death_types: clone_str_vec(c.grave.ignored_death_types)
+            unlockable: c.grave.unlockable
+            random_spawn: RandomSpawnConfig {
+                percent_spawn_chance: c.grave.random_spawn.percent_spawn_chance
+                spawn_entity: c.grave.random_spawn.spawn_entity.clone()
+                spawn_nbt: c.grave.random_spawn.spawn_nbt.clone()
+            }
+            generate_on_last_ground_pos: c.grave.generate_on_last_ground_pos
+            try_generate_on_ground: c.grave.try_generate_on_ground
+            generation_max_distance: c.grave.generation_max_distance
+            use_soft_block_whitelist: c.grave.use_soft_block_whitelist
+            use_strict_block_blacklist: c.grave.use_strict_block_blacklist
+            replace_old_when_claimed: c.grave.replace_old_when_claimed
+            drop_items_if_destroyed: c.grave.drop_items_if_destroyed
+            notify_owner_if_destroyed: c.grave.notify_owner_if_destroyed
+            persistent_graves: c.grave.persistent_graves
+            dimension_blacklist: clone_str_vec(c.grave.dimension_blacklist)
+            block_under_grave: BlockUnderGraveConfig {
+                enabled: c.grave.block_under_grave.enabled
+                block_in_dimensions: move under
+                generate_on_protected_land: c.grave.block_under_grave.generate_on_protected_land
+                generate_in_own_claim: c.grave.block_under_grave.generate_in_own_claim
+            }
+            sell_out_offline_people: c.grave.sell_out_offline_people
+            max_backups_per_person: c.grave.max_backups_per_person
+            drop_from_oldest_when_deleted: c.grave.drop_from_oldest_when_deleted
+        }
+        respawn: RespawnConfig {
+            respawn_effects: move effs
+            respawn_health: c.respawn.respawn_health
+            reset_hunger: c.respawn.reset_hunger
+            respawn_hunger: c.respawn.respawn_hunger
+            reset_saturation: c.respawn.reset_saturation
+            respawn_saturation: c.respawn.respawn_saturation
+            extra_item_drops: move drops
+            treat_binding_curse: c.respawn.treat_binding_curse
+        }
+        compat: c.compat
+        command: CommandConfig {
+            main_command: c.command.main_command.clone()
+            base_permission_level: c.command.base_permission_level
+            view_latest_permission_level: c.command.view_latest_permission_level
+            view_self_permission_level: c.command.view_self_permission_level
+            view_user_permission_level: c.command.view_user_permission_level
+            view_all_permission_level: c.command.view_all_permission_level
+            restore_permission_level: c.command.restore_permission_level
+            rob_permission_level: c.command.rob_permission_level
+            whitelist_permission_level: c.command.whitelist_permission_level
+            delete_permission_level: c.command.delete_permission_level
+            unlock_permission_level: c.command.unlock_permission_level
+        }
+        rendering: c.rendering
+        extra: c.extra
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_perm(v: u8) -> u8 {
+    if v > 4u8 { 4u8 } else { v }
+}
+
+/// Clamps all numeric fields of `cfg` to safe, valid bounds.
+pub fn config_sanitize(mut cfg: Config) {
+    cfg.exp.drop_percentage = clamp_i32(cfg.exp.drop_percentage, 0i32, 100i32)
+    cfg.exp.keep_percentage = clamp_i32(cfg.exp.keep_percentage, 0i32, 100i32)
+    cfg.inventory.item_loss.percent_chance_of_loss = clamp_i32(cfg.inventory.item_loss.percent_chance_of_loss, 0i32, 100i32)
+    cfg.inventory.item_loss.loss_range_from = clamp_i32(cfg.inventory.item_loss.loss_range_from, 0i32, 4096i32)
+    cfg.inventory.item_loss.loss_range_to = clamp_i32(cfg.inventory.item_loss.loss_range_to, 0i32, 4096i32)
+    if cfg.inventory.item_loss.use_percent_range {
+        cfg.inventory.item_loss.loss_range_from = clamp_i32(cfg.inventory.item_loss.loss_range_from, 0i32, 100i32)
+        cfg.inventory.item_loss.loss_range_to = clamp_i32(cfg.inventory.item_loss.loss_range_to, 0i32, 100i32)
+    }
+    cfg.grave.required_item_count = clamp_i32(cfg.grave.required_item_count, 1i32, 99i32)
+    if cfg.grave.required_item.is_empty() {
+        cfg.grave.required_item = "yigd:grave"
+    }
+    cfg.grave.grave_robbing.after_time = clamp_i32(cfg.grave.grave_robbing.after_time, 0i32, 1_000_000i32)
+    cfg.grave.grave_timeout.after_time = clamp_i32(cfg.grave.grave_timeout.after_time, 1i32, 1_000_000i32)
+    cfg.grave.random_spawn.percent_spawn_chance = clamp_i32(cfg.grave.random_spawn.percent_spawn_chance, 0i32, 100i32)
+    cfg.grave.generation_max_distance.x = clamp_i32(cfg.grave.generation_max_distance.x, 0i32, 12i32)
+    cfg.grave.generation_max_distance.y = clamp_i32(cfg.grave.generation_max_distance.y, 0i32, 12i32)
+    cfg.grave.generation_max_distance.z = clamp_i32(cfg.grave.generation_max_distance.z, 0i32, 12i32)
+    cfg.grave.max_backups_per_person = clamp_i32(cfg.grave.max_backups_per_person, 1i32, HARD_MAX_BACKUPS_PER_PLAYER.to_i32())
+    cfg.respawn.respawn_health = clamp_i32(cfg.respawn.respawn_health, -1i32, 1024i32)
+    cfg.respawn.respawn_hunger = clamp_i32(cfg.respawn.respawn_hunger, -1i32, 20i32)
+    if !std.f32.is_finite(cfg.respawn.respawn_saturation) || cfg.respawn.respawn_saturation < 0.0f32 {
+        cfg.respawn.respawn_saturation = -1.0f32
+    } else if cfg.respawn.respawn_saturation > 20.0f32 {
+        cfg.respawn.respawn_saturation = 20.0f32
+    }
+    if cfg.command.main_command.is_empty() || cfg.command.main_command.contains(" ") {
+        cfg.command.main_command = "yigd"
+    }
+    cfg.command.base_permission_level = clamp_perm(cfg.command.base_permission_level)
+    cfg.command.view_latest_permission_level = clamp_perm(cfg.command.view_latest_permission_level)
+    cfg.command.view_self_permission_level = clamp_perm(cfg.command.view_self_permission_level)
+    cfg.command.view_user_permission_level = clamp_perm(cfg.command.view_user_permission_level)
+    cfg.command.view_all_permission_level = clamp_perm(cfg.command.view_all_permission_level)
+    cfg.command.restore_permission_level = clamp_perm(cfg.command.restore_permission_level)
+    cfg.command.rob_permission_level = clamp_perm(cfg.command.rob_permission_level)
+    cfg.command.whitelist_permission_level = clamp_perm(cfg.command.whitelist_permission_level)
+    cfg.command.delete_permission_level = clamp_perm(cfg.command.delete_permission_level)
+    cfg.command.unlock_permission_level = clamp_perm(cfg.command.unlock_permission_level)
+    cfg.rendering.glowing_distance = clamp_i32(cfg.rendering.glowing_distance, 0i32, 256i32)
+    if !std.f64.is_finite(cfg.extra.death_sight.range) || cfg.extra.death_sight.range < 0.0f64 {
+        cfg.extra.death_sight.range = 64.0f64
+    } else if cfg.extra.death_sight.range > 256.0f64 {
+        cfg.extra.death_sight.range = 256.0f64
+    }
+    cfg.extra.death_scroll.use_time = clamp_i32(cfg.extra.death_scroll.use_time, 0i32, 72000i32)
+    cfg.extra.death_scroll.use_cooldown = clamp_i32(cfg.extra.death_scroll.use_cooldown, 0i32, 72000i32)
+}
+
+/// Looks up the configured minimum grave Y level for `dim_name` (falling back to `"misc"`, then `world_min_y`).
+@budget(max_heap_allocs: 0)
+pub fn config_min_grave_y(cfg: Config, dim_name: str, world_min_y: i32) -> i32 {
+    let misc: Option<i32> = .None
+    for i in 0u64..cfg.grave.minimum_grave_y_level.len() {
+        if cfg.grave.minimum_grave_y_level[i].key == dim_name {
+            return cfg.grave.minimum_grave_y_level[i].value
+        }
+        if cfg.grave.minimum_grave_y_level[i].key == "misc" {
+            misc = .Some(cfg.grave.minimum_grave_y_level[i].value)
+        }
+    }
+    misc ?? world_min_y
+}
+
+/// Looks up the configured supporting block ID for `dim_name` (falling back to `"misc"`).
+pub fn config_block_under(cfg: Config, dim_name: str) -> Option<str> {
+    let misc: Option<str> = .None
+    let list: [DimStrEntry] = cfg.grave.block_under_grave.block_in_dimensions.view_of()
+    for i in 0u64..list.len() {
+        if list[i].key == dim_name {
+            return .Some(list[i].value.clone())
+        }
+        if list[i].key == "misc" {
+            misc = .Some(list[i].value.clone())
+        }
+    }
+    misc
+}
+
+// ---------------------------------------------------------------------------
+// `config/yigd.bcfg` (`Save.cfg_get` / `Save.cfg_set`) helpers
+// ---------------------------------------------------------------------------
+
+priv fn get_bool(key: str, def: bool) -> bool needs { marrow.Save } {
+    let fb: str = if def { "true" } else { "false" }
+    let raw: str = marrow.Save.cfg_get(key, fb).trim()
+    if raw == "true" || raw == "1" { true }
+    else if raw == "false" || raw == "0" { false }
+    else { def }
+}
+
+priv fn set_bool(key: str, v: bool) needs { marrow.Save } {
+    marrow.Save.cfg_set(key, if v { "true" } else { "false" })
+}
+
+priv fn get_i32(key: str, def: i32) -> i32 needs { marrow.Save } {
+    let fb: str = ""
+    std.text.push_i64(mut fb, def.to_i64())
+    let raw: str = marrow.Save.cfg_get(key, fb).trim()
+    let parsed: i64 = std.num.parse_i64(raw) ?? def.to_i64()
+    if parsed < -2147483648i64 { -2147483647i32 - 1i32 }
+    else if parsed > 2147483647i64 { 2147483647i32 }
+    else { parsed.to_i32() }
+}
+
+priv fn set_i32(key: str, v: i32) needs { marrow.Save } {
+    let s: str = ""
+    std.text.push_i64(mut s, v.to_i64())
+    marrow.Save.cfg_set(key, s)
+}
+
+priv fn get_perm(key: str, def: u8) -> u8 needs { marrow.Save } {
+    let v: i32 = get_i32(key, def.to_i32())
+    if v < 0i32 { 0u8 } else if v > 4i32 { 4u8 } else { v.to_u8() }
+}
+
+priv fn get_f64(key: str, def: f64) -> f64 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "$def").trim()
+    let v: f64 = std.num.parse_f64(raw) ?? def
+    if std.f64.is_finite(v) { v } else { def }
+}
+
+priv fn parse_i32_list(raw: str) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new<i32>()
+    let t: str = raw.trim()
+    if t.is_empty() { return out }
+    let parts: Vec<str> = t.split(",")
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].trim()
+        if p.is_empty() { continue }
+        let vo: Option<i64> = try std.num.parse_i64(p)
+        if vo is .Some(v) {
+            if v >= 0i64 && v <= 255i64 && out.len() < 128u64 {
+                out.push(v.to_i32())
+            }
+        }
+    }
+    out
+}
+
+priv fn fmt_i32_list(xs: Vec<i32>) -> str {
+    let s: str = ""
+    for i in 0u64..xs.len() {
+        if i > 0u64 { s.push(",") }
+        std.text.push_i64(mut s, xs[i].to_i64())
+    }
+    s
+}
+
+priv fn parse_str_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let t: str = raw.trim()
+    if t.is_empty() { return out }
+    let parts: Vec<str> = t.split(",")
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].trim()
+        if !p.is_empty() && out.len() < 128u64 {
+            out.push(truncate_utf8(p, MAX_ID_BYTES))
+        }
+    }
+    out
+}
+
+priv fn fmt_str_list(xs: Vec<str>) -> str {
+    let s: str = ""
+    for i in 0u64..xs.len() {
+        if i > 0u64 { s.push(",") }
+        s.push(xs[i])
+    }
+    s
+}
+
+priv fn parse_dim_int_map(raw: str, fallback: Vec<DimIntEntry>) -> Vec<DimIntEntry> {
+    let t: str = raw.trim()
+    if t.is_empty() {
+        let out: Vec<DimIntEntry> = Vec.with_capacity<DimIntEntry>(fallback.len())
+        for i in 0u64..fallback.len() {
+            out.push(DimIntEntry { key: fallback[i].key.clone(), value: fallback[i].value })
+        }
+        return out
+    }
+    let out: Vec<DimIntEntry> = Vec.new<DimIntEntry>()
+    let parts: Vec<str> = t.split(",")
+    for i in 0u64..parts.len() {
+        let kv: Vec<str> = parts[i].split("=")
+        if kv.len() == 2u64 {
+            let k: str = kv[0u64].trim()
+            let vs: str = kv[1u64].trim()
+            if !k.is_empty() {
+                let vo: Option<i64> = try std.num.parse_i64(vs)
+                if vo is .Some(v) {
+                    if v >= -2048i64 && v <= 2048i64 && out.len() < 64u64 {
+                        out.push(DimIntEntry { key: move k, value: v.to_i32() })
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        for i in 0u64..fallback.len() {
+            out.push(DimIntEntry { key: fallback[i].key.clone(), value: fallback[i].value })
+        }
+    }
+    out
+}
+
+priv fn fmt_dim_int_map(xs: Vec<DimIntEntry>) -> str {
+    let s: str = ""
+    for i in 0u64..xs.len() {
+        if i > 0u64 { s.push(",") }
+        s.push(xs[i].key)
+        s.push("=")
+        std.text.push_i64(mut s, xs[i].value.to_i64())
+    }
+    s
+}
+
+priv fn parse_dim_str_map(raw: str, fallback: Vec<DimStrEntry>) -> Vec<DimStrEntry> {
+    let t: str = raw.trim()
+    let out: Vec<DimStrEntry> = Vec.new<DimStrEntry>()
+    if !t.is_empty() {
+        let parts: Vec<str> = t.split(",")
+        for i in 0u64..parts.len() {
+            let kv: Vec<str> = parts[i].split("=")
+            if kv.len() == 2u64 {
+                let k: str = kv[0u64].trim()
+                let v: str = kv[1u64].trim()
+                if !k.is_empty() && !v.is_empty() && out.len() < 64u64 {
+                    out.push(DimStrEntry { key: move k, value: move v })
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        for i in 0u64..fallback.len() {
+            out.push(DimStrEntry { key: fallback[i].key.clone(), value: fallback[i].value.clone() })
+        }
+    }
+    out
+}
+
+priv fn fmt_dim_str_map(xs: Vec<DimStrEntry>) -> str {
+    let s: str = ""
+    for i in 0u64..xs.len() {
+        if i > 0u64 { s.push(",") }
+        s.push(xs[i].key)
+        s.push("=")
+        s.push(xs[i].value)
+    }
+    s
+}
+
+// Format: `minecraft:resistance|1|200|true;minecraft:speed|2|100|false`
+priv fn parse_effects(raw: str) -> Vec<RespawnEffect> {
+    let out: Vec<RespawnEffect> = Vec.new<RespawnEffect>()
+    let t: str = raw.trim()
+    if t.is_empty() { return out }
+    let entries: Vec<str> = t.split(";")
+    for i in 0u64..entries.len() {
+        let fs: Vec<str> = entries[i].split("|")
+        if fs.len() >= 3u64 && out.len() < 32u64 {
+            let nm: str = fs[0u64].trim()
+            let lvl: i64 = std.num.parse_i64(fs[1u64].trim()) ?? 1i64
+            let dur: i64 = std.num.parse_i64(fs[2u64].trim()) ?? 0i64
+            let bub: bool = if fs.len() >= 4u64 { fs[3u64].trim() == "true" } else { false }
+            if !nm.is_empty() && dur > 0i64 {
+                let lc: i32 = if lvl < 1i64 { 1i32 } else if lvl > 256i64 { 256i32 } else { lvl.to_i32() }
+                let dc: i32 = if dur > 1_000_000i64 { 1_000_000i32 } else { dur.to_i32() }
+                out.push(RespawnEffect { effect_name: move nm, effect_level: lc, effect_time: dc, show_bubbles: bub })
+            }
+        }
+    }
+    out
+}
+
+priv fn fmt_effects(xs: Vec<RespawnEffect>) -> str {
+    let s: str = ""
+    for i in 0u64..xs.len() {
+        if i > 0u64 { s.push(";") }
+        s.push(xs[i].effect_name)
+        s.push("|")
+        std.text.push_i64(mut s, xs[i].effect_level.to_i64())
+        s.push("|")
+        std.text.push_i64(mut s, xs[i].effect_time.to_i64())
+        s.push(if xs[i].show_bubbles { "|true" } else { "|false" })
+    }
+    s
+}
+
+// Format: `minecraft:bread|4;minecraft:torch|8`
+priv fn parse_extra_drops(raw: str) -> Vec<ExtraItemDrop> {
+    let out: Vec<ExtraItemDrop> = Vec.new<ExtraItemDrop>()
+    let t: str = raw.trim()
+    if t.is_empty() { return out }
+    let entries: Vec<str> = t.split(";")
+    for i in 0u64..entries.len() {
+        let fs: Vec<str> = entries[i].split("|")
+        if fs.len() >= 2u64 && out.len() < 32u64 {
+            let id: str = fs[0u64].trim()
+            let cnt: i64 = std.num.parse_i64(fs[1u64].trim()) ?? 0i64
+            let nbt: str = if fs.len() >= 3u64 { fs[2u64].trim() } else { "" }
+            if !id.is_empty() && cnt > 0i64 {
+                let cc: i32 = if cnt > 99i64 { 99i32 } else { cnt.to_i32() }
+                out.push(ExtraItemDrop { item_id: move id, count: cc, item_nbt: move nbt })
+            }
+        }
+    }
+    out
+}
+
+priv fn fmt_extra_drops(xs: Vec<ExtraItemDrop>) -> str {
+    let s: str = ""
+    for i in 0u64..xs.len() {
+        if i > 0u64 { s.push(";") }
+        s.push(xs[i].item_id)
+        s.push("|")
+        std.text.push_i64(mut s, xs[i].count.to_i64())
+        if !xs[i].item_nbt.is_empty() {
+            s.push("|")
+            s.push(xs[i].item_nbt)
+        }
+    }
+    s
+}
+
+priv fn parse_priority(s: str, def: ClaimPriority) -> ClaimPriority {
+    if s == "INVENTORY" { .Inventory } else if s == "GRAVE" { .Grave } else { def }
+}
+
+priv fn parse_drop_type(s: str, def: DropType) -> DropType {
+    if s == "ON_GROUND" { .OnGround } else if s == "IN_INVENTORY" { .InInventory } else { def }
+}
+
+priv fn parse_exp_beh(s: str, def: ExpDropBehaviour) -> ExpDropBehaviour {
+    if s == "PERCENTAGE" { .Percentage }
+    else if s == "VANILLA" { .Vanilla }
+    else if s == "BEST_OF_BOTH" { .BestOfBoth }
+    else if s == "WORST_OF_BOTH" { .WorstOfBoth }
+    else { def }
+}
+
+priv fn parse_time_unit(s: str, def: TimeUnitCfg) -> TimeUnitCfg {
+    if s == "SECONDS" { .Seconds }
+    else if s == "MINUTES" { .Minutes }
+    else if s == "HOURS" { .Hours }
+    else if s == "DAYS" { .Days }
+    else { def }
+}
+
+priv fn parse_key_targeting(s: str, def: KeyTargeting) -> KeyTargeting {
+    if s == "ANY_GRAVE" { .AnyGrave }
+    else if s == "PLAYER_GRAVE" { .PlayerGrave }
+    else if s == "SPECIFIC_GRAVE" { .SpecificGrave }
+    else { def }
+}
+
+priv fn parse_scroll_fn(s: str, def: ScrollClickFn) -> ScrollClickFn {
+    if s == "VIEW_CONTENTS" { .ViewContents }
+    else if s == "RESTORE_CONTENTS" { .RestoreContents }
+    else if s == "TELEPORT_TO_LOCATION" { .TeleportToLocation }
+    else { def }
+}
+
+priv fn parse_compass_target(s: str, def: CompassTarget) -> CompassTarget {
+    if s == "DISABLED" { .Disabled }
+    else if s == "PLAYER" { .Player }
+    else if s == "ALL" { .All }
+    else { def }
+}
+
+priv fn parse_ds_target(s: str, def: DeathSightTarget) -> DeathSightTarget {
+    if s == "OWN_GRAVES" { .OwnGraves }
+    else if s == "PLAYER_GRAVES" { .PlayerGraves }
+    else if s == "ALL_GRAVES" { .AllGraves }
+    else { def }
+}
+
+/// Loads `Config` from `marrow.Save.cfg_get` (`config/yigd.bcfg`), falling back to upstream defaults.
+pub fn config_load() -> Config needs { marrow.Save } {
+    let d: Config = config_default()
+    let c: Config = config_default()
+
+    // inventoryConfig
+    c.inventory.drop_player_head = get_bool("yigd.inventory.drop_player_head", d.inventory.drop_player_head)
+    c.inventory.lose_soulbound_level_on_death = get_bool("yigd.inventory.lose_soulbound_level_on_death", d.inventory.lose_soulbound_level_on_death)
+    c.inventory.vanishing_slots = parse_i32_list(marrow.Save.cfg_get("yigd.inventory.vanishing_slots", ""))
+    c.inventory.soulbound_slots = parse_i32_list(marrow.Save.cfg_get("yigd.inventory.soulbound_slots", ""))
+    c.inventory.drop_on_ground_slots = parse_i32_list(marrow.Save.cfg_get("yigd.inventory.drop_on_ground_slots", ""))
+    c.inventory.item_loss.enabled = get_bool("yigd.inventory.item_loss.enabled", d.inventory.item_loss.enabled)
+    c.inventory.item_loss.affect_stacks = get_bool("yigd.inventory.item_loss.affect_stacks", d.inventory.item_loss.affect_stacks)
+    c.inventory.item_loss.use_percent_range = get_bool("yigd.inventory.item_loss.use_percent_range", d.inventory.item_loss.use_percent_range)
+    c.inventory.item_loss.loss_range_from = get_i32("yigd.inventory.item_loss.loss_range_from", d.inventory.item_loss.loss_range_from)
+    c.inventory.item_loss.loss_range_to = get_i32("yigd.inventory.item_loss.loss_range_to", d.inventory.item_loss.loss_range_to)
+    c.inventory.item_loss.weighted_selection = get_bool("yigd.inventory.item_loss.weighted_selection", d.inventory.item_loss.weighted_selection)
+    c.inventory.item_loss.loss_drop_rule = drop_rule_parse(marrow.Save.cfg_get("yigd.inventory.item_loss.loss_drop_rule", "DESTROY").trim(), .Destroy)
+    c.inventory.item_loss.percent_chance_of_loss = get_i32("yigd.inventory.item_loss.percent_chance_of_loss", d.inventory.item_loss.percent_chance_of_loss)
+    c.inventory.item_loss.can_lose_soulbound = get_bool("yigd.inventory.item_loss.can_lose_soulbound", d.inventory.item_loss.can_lose_soulbound)
+    c.inventory.item_loss.include_modded_inventories = get_bool("yigd.inventory.item_loss.include_modded_inventories", d.inventory.item_loss.include_modded_inventories)
+
+    // expConfig
+    c.exp.drop_behaviour = parse_exp_beh(marrow.Save.cfg_get("yigd.exp.drop_behaviour", "BEST_OF_BOTH").trim(), .BestOfBoth)
+    c.exp.drop_percentage = get_i32("yigd.exp.drop_percentage", d.exp.drop_percentage)
+    c.exp.keep_percentage = get_i32("yigd.exp.keep_percentage", d.exp.keep_percentage)
+
+    // graveConfig
+    c.grave.enabled = get_bool("yigd.grave.enabled", d.grave.enabled)
+    c.grave.store_items = get_bool("yigd.grave.store_items", d.grave.store_items)
+    c.grave.store_xp = get_bool("yigd.grave.store_xp", d.grave.store_xp)
+    c.grave.inform_grave_location = get_bool("yigd.grave.inform_grave_location", d.grave.inform_grave_location)
+    c.grave.require_item = get_bool("yigd.grave.require_item", d.grave.require_item)
+    c.grave.required_item = marrow.Save.cfg_get("yigd.grave.required_item", "yigd:grave").trim()
+    c.grave.required_item_count = get_i32("yigd.grave.required_item_count", d.grave.required_item_count)
+    c.grave.require_shovel_to_loot = get_bool("yigd.grave.require_shovel_to_loot", d.grave.require_shovel_to_loot)
+    c.grave.retrieve_methods.on_click = get_bool("yigd.grave.retrieve.on_click", d.grave.retrieve_methods.on_click)
+    c.grave.retrieve_methods.on_break = get_bool("yigd.grave.retrieve.on_break", d.grave.retrieve_methods.on_break)
+    c.grave.retrieve_methods.on_sneak = get_bool("yigd.grave.retrieve.on_sneak", d.grave.retrieve_methods.on_sneak)
+    c.grave.retrieve_methods.on_stand = get_bool("yigd.grave.retrieve.on_stand", d.grave.retrieve_methods.on_stand)
+    c.grave.merge_stacks_on_retrieve = get_bool("yigd.grave.merge_stacks_on_retrieve", d.grave.merge_stacks_on_retrieve)
+    c.grave.drop_on_retrieve = parse_drop_type(marrow.Save.cfg_get("yigd.grave.drop_on_retrieve", "IN_INVENTORY").trim(), .InInventory)
+    c.grave.drop_grave_block = get_bool("yigd.grave.drop_grave_block", d.grave.drop_grave_block)
+    c.grave.generate_empty_graves = get_bool("yigd.grave.generate_empty_graves", d.grave.generate_empty_graves)
+    c.grave.override_spawn_protection = get_bool("yigd.grave.override_spawn_protection", d.grave.override_spawn_protection)
+    c.grave.claim_priority = parse_priority(marrow.Save.cfg_get("yigd.grave.claim_priority", "GRAVE").trim(), .Grave)
+    c.grave.grave_robbing.enabled = get_bool("yigd.grave.robbing.enabled", d.grave.grave_robbing.enabled)
+    c.grave.grave_robbing.killer_skip_wait_time = get_bool("yigd.grave.robbing.killer_skip_wait_time", d.grave.grave_robbing.killer_skip_wait_time)
+    c.grave.grave_robbing.after_time = get_i32("yigd.grave.robbing.after_time", d.grave.grave_robbing.after_time)
+    c.grave.grave_robbing.time_unit = parse_time_unit(marrow.Save.cfg_get("yigd.grave.robbing.time_unit", "HOURS").trim(), .Hours)
+    c.grave.grave_robbing.rob_priority = parse_priority(marrow.Save.cfg_get("yigd.grave.robbing.rob_priority", "INVENTORY").trim(), .Inventory)
+    c.grave.grave_robbing.notify_when_robbed = get_bool("yigd.grave.robbing.notify_when_robbed", d.grave.grave_robbing.notify_when_robbed)
+    c.grave.grave_robbing.tell_who_robbed = get_bool("yigd.grave.robbing.tell_who_robbed", d.grave.grave_robbing.tell_who_robbed)
+    c.grave.grave_timeout.enabled = get_bool("yigd.grave.timeout.enabled", d.grave.grave_timeout.enabled)
+    c.grave.grave_timeout.after_time = get_i32("yigd.grave.timeout.after_time", d.grave.grave_timeout.after_time)
+    c.grave.grave_timeout.time_unit = parse_time_unit(marrow.Save.cfg_get("yigd.grave.timeout.time_unit", "HOURS").trim(), .Hours)
+    c.grave.grave_timeout.drop_contents_on_timeout = get_bool("yigd.grave.timeout.drop_contents_on_timeout", d.grave.grave_timeout.drop_contents_on_timeout)
+    c.grave.treat_binding_curse = get_bool("yigd.grave.treat_binding_curse", d.grave.treat_binding_curse)
+    c.grave.generate_grave_in_void = get_bool("yigd.grave.generate_grave_in_void", d.grave.generate_grave_in_void)
+    c.grave.minimum_grave_y_level = parse_dim_int_map(marrow.Save.cfg_get("yigd.grave.minimum_grave_y_level", ""), d.grave.minimum_grave_y_level)
+    c.grave.generate_only_within_border = get_bool("yigd.grave.generate_only_within_border", d.grave.generate_only_within_border)
+    c.grave.ignored_death_types = parse_str_list(marrow.Save.cfg_get("yigd.grave.ignored_death_types", ""))
+    c.grave.unlockable = get_bool("yigd.grave.unlockable", d.grave.unlockable)
+    c.grave.random_spawn.percent_spawn_chance = get_i32("yigd.grave.random_spawn.percent_spawn_chance", 0i32)
+    c.grave.random_spawn.spawn_entity = marrow.Save.cfg_get("yigd.grave.random_spawn.spawn_entity", "minecraft:zombie").trim()
+    c.grave.random_spawn.spawn_nbt = marrow.Save.cfg_get("yigd.grave.random_spawn.spawn_nbt", d.grave.random_spawn.spawn_nbt)
+    c.grave.generate_on_last_ground_pos = get_bool("yigd.grave.generate_on_last_ground_pos", d.grave.generate_on_last_ground_pos)
+    c.grave.try_generate_on_ground = get_bool("yigd.grave.try_generate_on_ground", d.grave.try_generate_on_ground)
+    c.grave.generation_max_distance.x = get_i32("yigd.grave.max_distance.x", 5i32)
+    c.grave.generation_max_distance.y = get_i32("yigd.grave.max_distance.y", 5i32)
+    c.grave.generation_max_distance.z = get_i32("yigd.grave.max_distance.z", 5i32)
+    c.grave.use_soft_block_whitelist = get_bool("yigd.grave.use_soft_block_whitelist", d.grave.use_soft_block_whitelist)
+    c.grave.use_strict_block_blacklist = get_bool("yigd.grave.use_strict_block_blacklist", d.grave.use_strict_block_blacklist)
+    c.grave.replace_old_when_claimed = get_bool("yigd.grave.replace_old_when_claimed", d.grave.replace_old_when_claimed)
+    c.grave.drop_items_if_destroyed = get_bool("yigd.grave.drop_items_if_destroyed", d.grave.drop_items_if_destroyed)
+    c.grave.notify_owner_if_destroyed = get_bool("yigd.grave.notify_owner_if_destroyed", d.grave.notify_owner_if_destroyed)
+    c.grave.persistent_graves.enabled = get_bool("yigd.grave.persistent.enabled", d.grave.persistent_graves.enabled)
+    c.grave.persistent_graves.show_death_day = get_bool("yigd.grave.persistent.show_death_day", d.grave.persistent_graves.show_death_day)
+    c.grave.persistent_graves.show_death_irl_time = get_bool("yigd.grave.persistent.show_death_irl_time", d.grave.persistent_graves.show_death_irl_time)
+    c.grave.persistent_graves.use_am_pm = get_bool("yigd.grave.persistent.use_am_pm", d.grave.persistent_graves.use_am_pm)
+    c.grave.dimension_blacklist = parse_str_list(marrow.Save.cfg_get("yigd.grave.dimension_blacklist", ""))
+    c.grave.block_under_grave.enabled = get_bool("yigd.grave.block_under.enabled", d.grave.block_under_grave.enabled)
+    c.grave.block_under_grave.block_in_dimensions = parse_dim_str_map(marrow.Save.cfg_get("yigd.grave.block_under.dimensions", ""), d.grave.block_under_grave.block_in_dimensions)
+    c.grave.block_under_grave.generate_on_protected_land = get_bool("yigd.grave.block_under.protected_land", false)
+    c.grave.block_under_grave.generate_in_own_claim = get_bool("yigd.grave.block_under.own_claim", true)
+    c.grave.sell_out_offline_people = get_bool("yigd.grave.sell_out_offline_people", false)
+    c.grave.max_backups_per_person = get_i32("yigd.grave.max_backups_per_person", 100i32)
+    c.grave.drop_from_oldest_when_deleted = get_bool("yigd.grave.drop_from_oldest_when_deleted", true)
+
+    // respawnConfig
+    c.respawn.respawn_effects = parse_effects(marrow.Save.cfg_get("yigd.respawn.effects", ""))
+    c.respawn.respawn_health = get_i32("yigd.respawn.health", -1i32)
+    c.respawn.reset_hunger = get_bool("yigd.respawn.reset_hunger", true)
+    c.respawn.respawn_hunger = get_i32("yigd.respawn.hunger", -1i32)
+    c.respawn.reset_saturation = get_bool("yigd.respawn.reset_saturation", true)
+    c.respawn.respawn_saturation = get_f64("yigd.respawn.saturation", -1.0f64).to_f32()
+    c.respawn.extra_item_drops = parse_extra_drops(marrow.Save.cfg_get("yigd.respawn.extra_item_drops", ""))
+    c.respawn.treat_binding_curse = get_bool("yigd.respawn.treat_binding_curse", true)
+
+    // compatConfig
+    c.compat.enable_protection_api_compat = get_bool("yigd.compat.protection_api", true)
+    c.compat.standard_drop_rule_in_claim = drop_rule_parse(marrow.Save.cfg_get("yigd.compat.drop_rule_in_claim", "DROP").trim(), .Drop)
+    c.compat.standard_drop_rule_in_own_claim = drop_rule_parse(marrow.Save.cfg_get("yigd.compat.drop_rule_in_own_claim", "PUT_IN_GRAVE").trim(), .PutInGrave)
+    c.compat.enable_accessories_compat = get_bool("yigd.compat.accessories", true)
+    c.compat.default_accessories_drop_rule = drop_rule_parse(marrow.Save.cfg_get("yigd.compat.accessories_drop_rule", "PUT_IN_GRAVE").trim(), .PutInGrave)
+    c.compat.enable_levelz_compat = get_bool("yigd.compat.levelz", true)
+    c.compat.default_levelz_drop_rule = drop_rule_parse(marrow.Save.cfg_get("yigd.compat.levelz_drop_rule", "PUT_IN_GRAVE").trim(), .PutInGrave)
+    c.compat.enable_travelers_backpack_compat = get_bool("yigd.compat.travelers_backpack", true)
+    c.compat.default_travelers_backpack_drop_rule = drop_rule_parse(marrow.Save.cfg_get("yigd.compat.travelers_backpack_drop_rule", "PUT_IN_GRAVE").trim(), .PutInGrave)
+    c.compat.enable_trinkets_compat = get_bool("yigd.compat.trinkets", true)
+    c.compat.default_trinkets_drop_rule = drop_rule_parse(marrow.Save.cfg_get("yigd.compat.trinkets_drop_rule", "PUT_IN_GRAVE").trim(), .PutInGrave)
+
+    // commandConfig
+    c.command.main_command = marrow.Save.cfg_get("yigd.command.main_command", "yigd").trim()
+    c.command.base_permission_level = get_perm("yigd.command.perm.base", 0u8)
+    c.command.view_latest_permission_level = get_perm("yigd.command.perm.view_latest", 0u8)
+    c.command.view_self_permission_level = get_perm("yigd.command.perm.view_self", 0u8)
+    c.command.view_user_permission_level = get_perm("yigd.command.perm.view_user", 2u8)
+    c.command.view_all_permission_level = get_perm("yigd.command.perm.view_all", 2u8)
+    c.command.restore_permission_level = get_perm("yigd.command.perm.restore", 2u8)
+    c.command.rob_permission_level = get_perm("yigd.command.perm.rob", 2u8)
+    c.command.whitelist_permission_level = get_perm("yigd.command.perm.whitelist", 3u8)
+    c.command.delete_permission_level = get_perm("yigd.command.perm.delete", 3u8)
+    c.command.unlock_permission_level = get_perm("yigd.command.perm.unlock", 0u8)
+
+    // graveRendering
+    c.rendering.use_custom_feature_renderer = get_bool("yigd.render.use_custom_feature_renderer", true)
+    c.rendering.use_skull_renderer = get_bool("yigd.render.use_skull_renderer", true)
+    c.rendering.use_text_renderer = get_bool("yigd.render.use_text_renderer", true)
+    c.rendering.adapt_renderer = get_bool("yigd.render.adapt_renderer", false)
+    c.rendering.use_glowing_effect = get_bool("yigd.render.use_glowing_effect", true)
+    c.rendering.glowing_distance = get_i32("yigd.render.glowing_distance", 15i32)
+
+    // extraFeatures
+    c.extra.enable_soulbound = get_bool("yigd.extra.enable_soulbound", true)
+    c.extra.death_sight.enabled = get_bool("yigd.extra.death_sight.enabled", false)
+    c.extra.death_sight.range = get_f64("yigd.extra.death_sight.range", 64.0f64)
+    c.extra.death_sight.targets = parse_ds_target(marrow.Save.cfg_get("yigd.extra.death_sight.targets", "PLAYER_GRAVES").trim(), .PlayerGraves)
+    c.extra.grave_keys.enabled = get_bool("yigd.extra.grave_keys.enabled", false)
+    c.extra.grave_keys.rebindable = get_bool("yigd.extra.grave_keys.rebindable", true)
+    c.extra.grave_keys.required = get_bool("yigd.extra.grave_keys.required", true)
+    c.extra.grave_keys.receive_on_respawn = get_bool("yigd.extra.grave_keys.receive_on_respawn", true)
+    c.extra.grave_keys.obtainable_from_gui = get_bool("yigd.extra.grave_keys.obtainable_from_gui", false)
+    c.extra.grave_keys.targeting = parse_key_targeting(marrow.Save.cfg_get("yigd.extra.grave_keys.targeting", "PLAYER_GRAVE").trim(), .PlayerGrave)
+    c.extra.death_scroll.enabled = get_bool("yigd.extra.death_scroll.enabled", false)
+    c.extra.death_scroll.rebindable = get_bool("yigd.extra.death_scroll.rebindable", false)
+    c.extra.death_scroll.receive_on_respawn = get_bool("yigd.extra.death_scroll.receive_on_respawn", false)
+    c.extra.death_scroll.click_function = parse_scroll_fn(marrow.Save.cfg_get("yigd.extra.death_scroll.click_function", "VIEW_CONTENTS").trim(), .ViewContents)
+    c.extra.death_scroll.consume_on_use = get_bool("yigd.extra.death_scroll.consume_on_use", false)
+    c.extra.death_scroll.use_time = get_i32("yigd.extra.death_scroll.use_time", 0i32)
+    c.extra.death_scroll.use_cooldown = get_i32("yigd.extra.death_scroll.use_cooldown", 0i32)
+    c.extra.grave_compass.receive_on_respawn = get_bool("yigd.extra.grave_compass.receive_on_respawn", false)
+    c.extra.grave_compass.consume_on_use = get_bool("yigd.extra.grave_compass.consume_on_use", true)
+    c.extra.grave_compass.delete_when_unlinked = get_bool("yigd.extra.grave_compass.delete_when_unlinked", true)
+    c.extra.grave_compass.clone_recovery_compass_with_gui = get_bool("yigd.extra.grave_compass.clone_recovery_compass_with_gui", false)
+    c.extra.grave_compass.point_to_closest = parse_compass_target(marrow.Save.cfg_get("yigd.extra.grave_compass.point_to_closest", "DISABLED").trim(), .Disabled)
+
+    config_sanitize(mut c)
+    c
+}
+
+/// Persists `cfg` into `marrow.Save.cfg_set` (`config/yigd.bcfg`). Never writes session UI state.
+pub fn config_save(c: Config) needs { marrow.Save } {
+    set_bool("yigd.inventory.drop_player_head", c.inventory.drop_player_head)
+    set_bool("yigd.inventory.lose_soulbound_level_on_death", c.inventory.lose_soulbound_level_on_death)
+    marrow.Save.cfg_set("yigd.inventory.vanishing_slots", fmt_i32_list(c.inventory.vanishing_slots))
+    marrow.Save.cfg_set("yigd.inventory.soulbound_slots", fmt_i32_list(c.inventory.soulbound_slots))
+    marrow.Save.cfg_set("yigd.inventory.drop_on_ground_slots", fmt_i32_list(c.inventory.drop_on_ground_slots))
+    set_bool("yigd.inventory.item_loss.enabled", c.inventory.item_loss.enabled)
+    set_bool("yigd.inventory.item_loss.affect_stacks", c.inventory.item_loss.affect_stacks)
+    set_bool("yigd.inventory.item_loss.use_percent_range", c.inventory.item_loss.use_percent_range)
+    set_i32("yigd.inventory.item_loss.loss_range_from", c.inventory.item_loss.loss_range_from)
+    set_i32("yigd.inventory.item_loss.loss_range_to", c.inventory.item_loss.loss_range_to)
+    set_bool("yigd.inventory.item_loss.weighted_selection", c.inventory.item_loss.weighted_selection)
+    marrow.Save.cfg_set("yigd.inventory.item_loss.loss_drop_rule", drop_rule_name(c.inventory.item_loss.loss_drop_rule))
+    set_i32("yigd.inventory.item_loss.percent_chance_of_loss", c.inventory.item_loss.percent_chance_of_loss)
+    set_bool("yigd.inventory.item_loss.can_lose_soulbound", c.inventory.item_loss.can_lose_soulbound)
+    set_bool("yigd.inventory.item_loss.include_modded_inventories", c.inventory.item_loss.include_modded_inventories)
+
+    marrow.Save.cfg_set("yigd.exp.drop_behaviour", exp_behaviour_name(c.exp.drop_behaviour))
+    set_i32("yigd.exp.drop_percentage", c.exp.drop_percentage)
+    set_i32("yigd.exp.keep_percentage", c.exp.keep_percentage)
+
+    set_bool("yigd.grave.enabled", c.grave.enabled)
+    set_bool("yigd.grave.store_items", c.grave.store_items)
+    set_bool("yigd.grave.store_xp", c.grave.store_xp)
+    set_bool("yigd.grave.inform_grave_location", c.grave.inform_grave_location)
+    set_bool("yigd.grave.require_item", c.grave.require_item)
+    marrow.Save.cfg_set("yigd.grave.required_item", c.grave.required_item)
+    set_i32("yigd.grave.required_item_count", c.grave.required_item_count)
+    set_bool("yigd.grave.require_shovel_to_loot", c.grave.require_shovel_to_loot)
+    set_bool("yigd.grave.retrieve.on_click", c.grave.retrieve_methods.on_click)
+    set_bool("yigd.grave.retrieve.on_break", c.grave.retrieve_methods.on_break)
+    set_bool("yigd.grave.retrieve.on_sneak", c.grave.retrieve_methods.on_sneak)
+    set_bool("yigd.grave.retrieve.on_stand", c.grave.retrieve_methods.on_stand)
+    set_bool("yigd.grave.merge_stacks_on_retrieve", c.grave.merge_stacks_on_retrieve)
+    marrow.Save.cfg_set("yigd.grave.drop_on_retrieve", drop_type_name(c.grave.drop_on_retrieve))
+    set_bool("yigd.grave.drop_grave_block", c.grave.drop_grave_block)
+    set_bool("yigd.grave.generate_empty_graves", c.grave.generate_empty_graves)
+    set_bool("yigd.grave.override_spawn_protection", c.grave.override_spawn_protection)
+    marrow.Save.cfg_set("yigd.grave.claim_priority", priority_name(c.grave.claim_priority))
+    set_bool("yigd.grave.robbing.enabled", c.grave.grave_robbing.enabled)
+    set_bool("yigd.grave.robbing.killer_skip_wait_time", c.grave.grave_robbing.killer_skip_wait_time)
+    set_i32("yigd.grave.robbing.after_time", c.grave.grave_robbing.after_time)
+    marrow.Save.cfg_set("yigd.grave.robbing.time_unit", time_unit_name(c.grave.grave_robbing.time_unit))
+    marrow.Save.cfg_set("yigd.grave.robbing.rob_priority", priority_name(c.grave.grave_robbing.rob_priority))
+    set_bool("yigd.grave.robbing.notify_when_robbed", c.grave.grave_robbing.notify_when_robbed)
+    set_bool("yigd.grave.robbing.tell_who_robbed", c.grave.grave_robbing.tell_who_robbed)
+    set_bool("yigd.grave.timeout.enabled", c.grave.grave_timeout.enabled)
+    set_i32("yigd.grave.timeout.after_time", c.grave.grave_timeout.after_time)
+    marrow.Save.cfg_set("yigd.grave.timeout.time_unit", time_unit_name(c.grave.grave_timeout.time_unit))
+    set_bool("yigd.grave.timeout.drop_contents_on_timeout", c.grave.grave_timeout.drop_contents_on_timeout)
+    set_bool("yigd.grave.treat_binding_curse", c.grave.treat_binding_curse)
+    set_bool("yigd.grave.generate_grave_in_void", c.grave.generate_grave_in_void)
+    marrow.Save.cfg_set("yigd.grave.minimum_grave_y_level", fmt_dim_int_map(c.grave.minimum_grave_y_level))
+    set_bool("yigd.grave.generate_only_within_border", c.grave.generate_only_within_border)
+    marrow.Save.cfg_set("yigd.grave.ignored_death_types", fmt_str_list(c.grave.ignored_death_types))
+    set_bool("yigd.grave.unlockable", c.grave.unlockable)
+    set_i32("yigd.grave.random_spawn.percent_spawn_chance", c.grave.random_spawn.percent_spawn_chance)
+    marrow.Save.cfg_set("yigd.grave.random_spawn.spawn_entity", c.grave.random_spawn.spawn_entity)
+    marrow.Save.cfg_set("yigd.grave.random_spawn.spawn_nbt", c.grave.random_spawn.spawn_nbt)
+    set_bool("yigd.grave.generate_on_last_ground_pos", c.grave.generate_on_last_ground_pos)
+    set_bool("yigd.grave.try_generate_on_ground", c.grave.try_generate_on_ground)
+    set_i32("yigd.grave.max_distance.x", c.grave.generation_max_distance.x)
+    set_i32("yigd.grave.max_distance.y", c.grave.generation_max_distance.y)
+    set_i32("yigd.grave.max_distance.z", c.grave.generation_max_distance.z)
+    set_bool("yigd.grave.use_soft_block_whitelist", c.grave.use_soft_block_whitelist)
+    set_bool("yigd.grave.use_strict_block_blacklist", c.grave.use_strict_block_blacklist)
+    set_bool("yigd.grave.replace_old_when_claimed", c.grave.replace_old_when_claimed)
+    set_bool("yigd.grave.drop_items_if_destroyed", c.grave.drop_items_if_destroyed)
+    set_bool("yigd.grave.notify_owner_if_destroyed", c.grave.notify_owner_if_destroyed)
+    set_bool("yigd.grave.persistent.enabled", c.grave.persistent_graves.enabled)
+    set_bool("yigd.grave.persistent.show_death_day", c.grave.persistent_graves.show_death_day)
+    set_bool("yigd.grave.persistent.show_death_irl_time", c.grave.persistent_graves.show_death_irl_time)
+    set_bool("yigd.grave.persistent.use_am_pm", c.grave.persistent_graves.use_am_pm)
+    marrow.Save.cfg_set("yigd.grave.dimension_blacklist", fmt_str_list(c.grave.dimension_blacklist))
+    set_bool("yigd.grave.block_under.enabled", c.grave.block_under_grave.enabled)
+    marrow.Save.cfg_set("yigd.grave.block_under.dimensions", fmt_dim_str_map(c.grave.block_under_grave.block_in_dimensions))
+    set_bool("yigd.grave.block_under.protected_land", c.grave.block_under_grave.generate_on_protected_land)
+    set_bool("yigd.grave.block_under.own_claim", c.grave.block_under_grave.generate_in_own_claim)
+    set_bool("yigd.grave.sell_out_offline_people", c.grave.sell_out_offline_people)
+    set_i32("yigd.grave.max_backups_per_person", c.grave.max_backups_per_person)
+    set_bool("yigd.grave.drop_from_oldest_when_deleted", c.grave.drop_from_oldest_when_deleted)
+
+    marrow.Save.cfg_set("yigd.respawn.effects", fmt_effects(c.respawn.respawn_effects))
+    set_i32("yigd.respawn.health", c.respawn.respawn_health)
+    set_bool("yigd.respawn.reset_hunger", c.respawn.reset_hunger)
+    set_i32("yigd.respawn.hunger", c.respawn.respawn_hunger)
+    set_bool("yigd.respawn.reset_saturation", c.respawn.reset_saturation)
+    let sat: f32 = c.respawn.respawn_saturation
+    marrow.Save.cfg_set("yigd.respawn.saturation", "$sat")
+    marrow.Save.cfg_set("yigd.respawn.extra_item_drops", fmt_extra_drops(c.respawn.extra_item_drops))
+    set_bool("yigd.respawn.treat_binding_curse", c.respawn.treat_binding_curse)
+
+    set_bool("yigd.compat.protection_api", c.compat.enable_protection_api_compat)
+    marrow.Save.cfg_set("yigd.compat.drop_rule_in_claim", drop_rule_name(c.compat.standard_drop_rule_in_claim))
+    marrow.Save.cfg_set("yigd.compat.drop_rule_in_own_claim", drop_rule_name(c.compat.standard_drop_rule_in_own_claim))
+    set_bool("yigd.compat.accessories", c.compat.enable_accessories_compat)
+    marrow.Save.cfg_set("yigd.compat.accessories_drop_rule", drop_rule_name(c.compat.default_accessories_drop_rule))
+    set_bool("yigd.compat.levelz", c.compat.enable_levelz_compat)
+    marrow.Save.cfg_set("yigd.compat.levelz_drop_rule", drop_rule_name(c.compat.default_levelz_drop_rule))
+    set_bool("yigd.compat.travelers_backpack", c.compat.enable_travelers_backpack_compat)
+    marrow.Save.cfg_set("yigd.compat.travelers_backpack_drop_rule", drop_rule_name(c.compat.default_travelers_backpack_drop_rule))
+    set_bool("yigd.compat.trinkets", c.compat.enable_trinkets_compat)
+    marrow.Save.cfg_set("yigd.compat.trinkets_drop_rule", drop_rule_name(c.compat.default_trinkets_drop_rule))
+
+    marrow.Save.cfg_set("yigd.command.main_command", c.command.main_command)
+    set_i32("yigd.command.perm.base", c.command.base_permission_level.to_i32())
+    set_i32("yigd.command.perm.view_latest", c.command.view_latest_permission_level.to_i32())
+    set_i32("yigd.command.perm.view_self", c.command.view_self_permission_level.to_i32())
+    set_i32("yigd.command.perm.view_user", c.command.view_user_permission_level.to_i32())
+    set_i32("yigd.command.perm.view_all", c.command.view_all_permission_level.to_i32())
+    set_i32("yigd.command.perm.restore", c.command.restore_permission_level.to_i32())
+    set_i32("yigd.command.perm.rob", c.command.rob_permission_level.to_i32())
+    set_i32("yigd.command.perm.whitelist", c.command.whitelist_permission_level.to_i32())
+    set_i32("yigd.command.perm.delete", c.command.delete_permission_level.to_i32())
+    set_i32("yigd.command.perm.unlock", c.command.unlock_permission_level.to_i32())
+
+    set_bool("yigd.render.use_custom_feature_renderer", c.rendering.use_custom_feature_renderer)
+    set_bool("yigd.render.use_skull_renderer", c.rendering.use_skull_renderer)
+    set_bool("yigd.render.use_text_renderer", c.rendering.use_text_renderer)
+    set_bool("yigd.render.adapt_renderer", c.rendering.adapt_renderer)
+    set_bool("yigd.render.use_glowing_effect", c.rendering.use_glowing_effect)
+    set_i32("yigd.render.glowing_distance", c.rendering.glowing_distance)
+
+    set_bool("yigd.extra.enable_soulbound", c.extra.enable_soulbound)
+    set_bool("yigd.extra.death_sight.enabled", c.extra.death_sight.enabled)
+    let dsr: f64 = c.extra.death_sight.range
+    marrow.Save.cfg_set("yigd.extra.death_sight.range", "$dsr")
+    marrow.Save.cfg_set("yigd.extra.death_sight.targets", death_sight_target_name(c.extra.death_sight.targets))
+    set_bool("yigd.extra.grave_keys.enabled", c.extra.grave_keys.enabled)
+    set_bool("yigd.extra.grave_keys.rebindable", c.extra.grave_keys.rebindable)
+    set_bool("yigd.extra.grave_keys.required", c.extra.grave_keys.required)
+    set_bool("yigd.extra.grave_keys.receive_on_respawn", c.extra.grave_keys.receive_on_respawn)
+    set_bool("yigd.extra.grave_keys.obtainable_from_gui", c.extra.grave_keys.obtainable_from_gui)
+    marrow.Save.cfg_set("yigd.extra.grave_keys.targeting", key_targeting_name(c.extra.grave_keys.targeting))
+    set_bool("yigd.extra.death_scroll.enabled", c.extra.death_scroll.enabled)
+    set_bool("yigd.extra.death_scroll.rebindable", c.extra.death_scroll.rebindable)
+    set_bool("yigd.extra.death_scroll.receive_on_respawn", c.extra.death_scroll.receive_on_respawn)
+    marrow.Save.cfg_set("yigd.extra.death_scroll.click_function", scroll_fn_name(c.extra.death_scroll.click_function))
+    set_bool("yigd.extra.death_scroll.consume_on_use", c.extra.death_scroll.consume_on_use)
+    set_i32("yigd.extra.death_scroll.use_time", c.extra.death_scroll.use_time)
+    set_i32("yigd.extra.death_scroll.use_cooldown", c.extra.death_scroll.use_cooldown)
+    set_bool("yigd.extra.grave_compass.receive_on_respawn", c.extra.grave_compass.receive_on_respawn)
+    set_bool("yigd.extra.grave_compass.consume_on_use", c.extra.grave_compass.consume_on_use)
+    set_bool("yigd.extra.grave_compass.delete_when_unlinked", c.extra.grave_compass.delete_when_unlinked)
+    set_bool("yigd.extra.grave_compass.clone_recovery_compass_with_gui", c.extra.grave_compass.clone_recovery_compass_with_gui)
+    marrow.Save.cfg_set("yigd.extra.grave_compass.point_to_closest", compass_target_name(c.extra.grave_compass.point_to_closest))
+}
+
+// ---------------------------------------------------------------------------
+// `data/yigd/custom/graveyard.json` and `grave_areas.json` parsers
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct RawGraveyardLoc {
+    priv x: i32 = 0i32
+    priv y: i32 = 0i32
+    priv z: i32 = 0i32
+    priv for_player: Option<str> = .None
+    priv direction: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RawGraveyard {
+    priv point2point: bool = false
+    priv dimension: str = "minecraft:overworld"
+    priv use_closest: bool = false
+    priv coordinates: Vec<RawGraveyardLoc> = []
+}
+
+@derive(std.Json)
+priv struct RawOverrideArea {
+    priv from: Vec<i32> = []
+    priv to: Vec<i32> = []
+    priv area_drop_rule: str = "PUT_IN_GRAVE"
+    priv y_dependent: bool = false
+    priv world_id: str = "minecraft:overworld"
+}
+
+@derive(std.Json)
+priv struct RawOverrideAreas {
+    priv default_drop_rule: str = "PUT_IN_GRAVE"
+    priv values: Vec<RawOverrideArea> = []
+}
+
+/// Expands a 2-point `GraveyardData` into an axis-aligned box when `point2point` is `true`,
+/// strictly capped at `MAX_GRAVEYARD_COORDS` to prevent unbounded allocation.
+pub fn graveyard_expand_point2point(mut gy: GraveyardData) {
+    if !gy.point2point || gy.locations.len() != 2u64 {
+        return
+    }
+    let a: BlockCoord = gy.locations[0u64].pos
+    let b: BlockCoord = gy.locations[1u64].pos
+    let min_x: i32 = if a.x <= b.x { a.x } else { b.x }
+    let max_x: i32 = if a.x >= b.x { a.x } else { b.x }
+    let min_y: i32 = if a.y <= b.y { a.y } else { b.y }
+    let max_y: i32 = if a.y >= b.y { a.y } else { b.y }
+    let min_z: i32 = if a.z <= b.z { a.z } else { b.z }
+    let max_z: i32 = if a.z >= b.z { a.z } else { b.z }
+    let dx: i64 = max_x.to_i64() - min_x.to_i64() + 1i64
+    let dy: i64 = max_y.to_i64() - min_y.to_i64() + 1i64
+    let dz: i64 = max_z.to_i64() - min_z.to_i64() + 1i64
+    if dx <= 0i64 || dy <= 0i64 || dz <= 0i64 {
+        return
+    }
+    if dx > MAX_GRAVEYARD_COORDS.to_i64()
+        || dy > MAX_GRAVEYARD_COORDS.to_i64()
+        || dz > MAX_GRAVEYARD_COORDS.to_i64()
+        || dx * dy > MAX_GRAVEYARD_COORDS.to_i64()
+        || dx * dy * dz > MAX_GRAVEYARD_COORDS.to_i64()
+    {
+        return
+    }
+    let out: Vec<GraveyardLoc> = Vec.with_capacity<GraveyardLoc>((dx * dy * dz).to_u64())
+    let x: i32 = min_x
+    while x <= max_x {
+        let y: i32 = min_y
+        while y <= max_y {
+            let z: i32 = min_z
+            while z <= max_z {
+                out.push(GraveyardLoc { pos: BlockCoord { x, y, z }, for_player: "", facing: .None })
+                if z == max_z { break }
+                z += 1i32
+            }
+            if y == max_y { break }
+            y += 1i32
+        }
+        if x == max_x { break }
+        x += 1i32
+    }
+    gy.locations = move out
+}
+
+/// Parses `data/yigd/custom/graveyard.json`, returning `.None` on malformed JSON.
+pub fn parse_graveyard_json(text: str) -> Option<GraveyardData> {
+    if text.len() > 262_144u64 {
+        return .None
+    }
+    let .Ok(raw) = (try std.json.decode<RawGraveyard>(text)) else {
+        return .None
+    }
+    let n: u64 = if raw.coordinates.len() > MAX_GRAVEYARD_COORDS { MAX_GRAVEYARD_COORDS } else { raw.coordinates.len() }
+    let locs: Vec<GraveyardLoc> = Vec.with_capacity<GraveyardLoc>(n)
+    for i in 0u64..n {
+        let fp: str = match raw.coordinates[i].for_player {
+            .Some(s) => truncate_utf8(s, MAX_NAME_BYTES),
+            .None => "",
+        }
+        let fc: Option<Facing> = match raw.coordinates[i].direction {
+            .Some(s) => facing_parse(s),
+            .None => .None,
+        }
+        locs.push(GraveyardLoc {
+            pos: BlockCoord { x: raw.coordinates[i].x, y: raw.coordinates[i].y, z: raw.coordinates[i].z }
+            for_player: move fp
+            facing: fc
+        })
+    }
+    let dim: str = if raw.dimension.is_empty() { "minecraft:overworld" } else { truncate_utf8(raw.dimension, MAX_ID_BYTES) }
+    let gy: GraveyardData = GraveyardData {
+        point2point: raw.point2point
+        dimension: move dim
+        use_closest: raw.use_closest
+        locations: move locs
+    }
+    graveyard_expand_point2point(mut gy)
+    .Some(move gy)
+}
+
+/// Parses `data/yigd/custom/grave_areas.json`, returning `.None` on malformed JSON.
+pub fn parse_grave_areas_json(text: str) -> Option<GraveOverrideAreas> {
+    if text.len() > 262_144u64 {
+        return .None
+    }
+    let .Ok(raw) = (try std.json.decode<RawOverrideAreas>(text)) else {
+        return .None
+    }
+    let def_rule: DropRule = drop_rule_parse(raw.default_drop_rule, .PutInGrave)
+    let n: u64 = if raw.values.len() > 512u64 { 512u64 } else { raw.values.len() }
+    let areas: Vec<OverrideArea> = Vec.with_capacity<OverrideArea>(n)
+    for i in 0u64..n {
+        if raw.values[i].from.len() != 3u64 || raw.values[i].to.len() != 3u64 {
+            continue
+        }
+        areas.push(OverrideArea {
+            world_id: truncate_utf8(raw.values[i].world_id, MAX_ID_BYTES)
+            from: BlockCoord { x: raw.values[i].from[0u64], y: raw.values[i].from[1u64], z: raw.values[i].from[2u64] }
+            to: BlockCoord { x: raw.values[i].to[0u64], y: raw.values[i].to[1u64], z: raw.values[i].to[2u64] }
+            drop_rule: drop_rule_parse(raw.values[i].area_drop_rule, def_rule)
+            y_dependent: raw.values[i].y_dependent
+        })
+    }
+    .Some(GraveOverrideAreas { default_drop_rule: def_rule, areas: move areas })
+}
