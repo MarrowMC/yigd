@@ -833,6 +833,14 @@
       "path": "/act",
       "body": {
         "type": "cmd",
+        "text": "/execute if block 0 64 0 yigd:grave[active=true] run say CHECK_GRAVE_ACTIVE_OK"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
         "text": "/execute if items entity @p hotbar.1 minecraft:diamond_pickaxe[minecraft:enchantments~[{enchantments:\"yigd:soulbound\",levels:1}]] run say CHECK_SOULBOUND_KEPT_OK"
       }
     },

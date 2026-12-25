@@ -4,9 +4,8 @@ namespace yigd
 // inter-mod binary IPC contract (`API_OP_EXTRACT_DEATH_DROPS = 10` and
 // `API_OP_RESTORE_SLOTS = 11`).
 //
-// Once Marrow core exposes `Core.service_call` (`GAP-ACC-01` / `GAP-YIGD-12`),
-// `hooks.blood` invokes these frames directly against `ACCESSORIES_SERVICE_ID`
-// with zero protocol changes.
+// Invoked synchronously via `Core.service_exists` and `Core.service_call`
+// against `ACCESSORIES_SERVICE_ID`; degrades gracefully when `accessories` is absent.
 
 /// Canonical `accessories` inter-mod service identifier.
 pub const ACCESSORIES_SERVICE_ID: str = "accessories.api.v1"
@@ -184,4 +183,106 @@ pub fn acc_decode_entries_response(raw: [u8], default_rule: DropRule) -> Option<
         return .None
     }
     .Some(move out)
+}
+
+/// Initial receive buffer size for `accessories.api.v1` calls (`512 * 47 + 5 = 24,069 B` fits in one call).
+priv const ACC_IPC_INIT_BUF: u64 = 32_768u64
+
+priv fn acc_call_service(op: u16, req: [u8]) -> Option<Vec<u8>> needs { marrow.Core } {
+    let sh: u64 = marrow.service_hash(ACCESSORIES_SERVICE_ID)
+    if !marrow.Core.service_exists(sh) {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(ACC_IPC_INIT_BUF, 0u8)
+    let sl: [u8] = buf.items.slice_mut(0u64, ACC_IPC_INIT_BUF)
+    let rc: i64 = marrow.Core.service_call(sh, op, req, mut sl)
+    if rc == marrow.SERVICE_ERR_TOO_SMALL {
+        let need: u64 = marrow.service_needed_len(buf.view_of()).to_u64()
+        if need == 0u64 || need > marrow.SERVICE_MAX_IO_BYTES {
+            return .None
+        }
+        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let bsl: [u8] = big.items.slice_mut(0u64, need)
+        let rc2: i64 = marrow.Core.service_call(sh, op, req, mut bsl)
+        if rc2 < 0i64 || rc2.to_u64() > need {
+            return .None
+        }
+        let n2: u64 = rc2.to_u64()
+        let out2: Vec<u8> = Vec.with_capacity<u8>(n2)
+        for i in 0u64..n2 { out2.push(big[i]) }
+        return .Some(move out2)
+    }
+    if rc < 0i64 || rc.to_u64() > ACC_IPC_INIT_BUF {
+        return .None
+    }
+    let n: u64 = rc.to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { out.push(buf[i]) }
+    .Some(move out)
+}
+
+/// Calls `accessories.api.v1` `ExtractDeathDrops` when `accessories` is loaded.
+/// Returns an empty `Vec` gracefully when the provider is absent, disabled, or returns an error.
+pub fn acc_extract_death_drops_live(
+    uuid: Uuid128,
+    keep_inventory: bool,
+    default_rule: DropRule,
+) -> Vec<CompatSlotEntry> needs { marrow.Core } {
+    if uuid_is_zero(uuid) {
+        return Vec.new<CompatSlotEntry>()
+    }
+    let (op, req) = acc_encode_extract_request(uuid, keep_inventory)
+    let .Some(raw) = acc_call_service(op, req.view_of()) else {
+        return Vec.new<CompatSlotEntry>()
+    }
+    match acc_decode_entries_response(raw.view_of(), default_rule) {
+        .Some(list) => list,
+        .None => Vec.new<CompatSlotEntry>(),
+    }
+}
+
+/// Calls `accessories.api.v1` `RestoreSlots` in batches of `ACC_MAX_RESTORE_BATCH`.
+/// Returns any occupied/missing-slot overflow (or all entries if `accessories` is absent or errors)
+/// so items are never silently voided.
+pub fn acc_restore_slots_live(
+    uuid: Uuid128,
+    entries: [CompatSlotEntry],
+) -> Vec<CompatSlotEntry> needs { marrow.Core } {
+    let overflow: Vec<CompatSlotEntry> = Vec.new<CompatSlotEntry>()
+    if entries.is_empty() {
+        return overflow
+    }
+    let mh: u64 = accessories_mod_hash()
+    let sh: u64 = marrow.service_hash(ACCESSORIES_SERVICE_ID)
+    if uuid_is_zero(uuid) || !marrow.Core.service_exists(sh) {
+        for i in 0u64..entries.len() { overflow.push(entries[i]) }
+        return overflow
+    }
+    let acc_only: Vec<CompatSlotEntry> = Vec.new<CompatSlotEntry>()
+    for i in 0u64..entries.len() {
+        if entries[i].mod_hash == mh {
+            acc_only.push(entries[i])
+        } else {
+            overflow.push(entries[i])
+        }
+    }
+    let off: u64 = 0u64
+    while off < acc_only.len() {
+        let rem: u64 = acc_only.len() - off
+        let take: u64 = if rem > ACC_MAX_RESTORE_BATCH { ACC_MAX_RESTORE_BATCH } else { rem }
+        let batch: [CompatSlotEntry] = acc_only.view_of()[off..(off + take)]
+        let (op, req) = acc_encode_restore_request(uuid, batch)
+        let ok: bool = false
+        if acc_call_service(op, req.view_of()) is .Some(raw) {
+            if acc_decode_entries_response(raw.view_of(), .PutInGrave) is .Some(left) {
+                for j in 0u64..left.len() { overflow.push(left[j]) }
+                ok = true
+            }
+        }
+        if !ok {
+            for j in 0u64..take { overflow.push(batch[j]) }
+        }
+        off += take
+    }
+    overflow
 }

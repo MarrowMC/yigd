@@ -6,8 +6,8 @@ namespace yigd
 //   3. Glowing through-wall 4-box silhouette outline via `Gpu.line_draw` (`BEAM_PIXEL_WIDTH | BEAM_NO_DEPTH`)
 //      gated by `useGlowingEffect`, `glowingDistance`, server-synced caps, and `yigd:death_sight`.
 //
-// Note: `adaptRenderer` (mimicking the block beneath the grave's ground slab) and
-// `OutlineBufferSource` post-process silhouette are tracked in `GAP-YIGD-09`.
+// Note: `adaptRenderer` uses `Gpu.set_block_materials` in `hooks.blood` to retexture the ground slab.
+// `OutlineBufferSource` was removed in 26.4.1 Renderpearl, so `Gpu.line_draw` (`BEAM_NO_DEPTH`) is canonical.
 
 /// Maximum squared camera distance (blocks^2) for drawing grave text and skulls (`64 * 64`).
 pub const GRAVE_RENDER_MAX_DIST_SQ: f64 = 4096.0f64

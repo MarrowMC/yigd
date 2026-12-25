@@ -50,8 +50,8 @@ pub struct LiveState {
     pub client_renders: Vec<GraveRenderEntry>
     /// Session-only flag: whether client has sent initial `UpdateConfig` C2S after join.
     pub client_sent_prio: bool
-    /// Session-only cached `yigd:grave` blockstate IDs (8 = 4 facings * 2 waterlogged; `0` = unresolved).
-    pub grave_state_cache: [u32; 8]
+    /// Session-only cached `yigd:grave` blockstate IDs (16 = 4 facings * 2 active * 2 waterlogged; `0` = unresolved).
+    pub grave_state_cache: [u32; 16]
     /// Session-only reusable 3D render scratch buffers.
     pub render_scratch: RenderScratch
     /// Session-only reusable S2C receive buffer (heap-allocated, never on stack).
@@ -62,6 +62,20 @@ pub struct LiveState {
     pub cfg_save_pending: bool
     /// Session-only cached `has_death_sight` for local player's helmet (refreshed on `on_client_tick`).
     pub local_has_death_sight: bool
+    /// Parsed `data/yigd/custom/grave_shape.json` override boxes (empty = bundled static `MSH2`).
+    pub grave_shape_boxes: Vec<marrow.BlockShapeBox>
+    /// Last observed `Data.data_revision()` for `/reload` detection.
+    pub last_data_rev: u64
+    /// `true` when `item_set_runtime_props` and unclaimed grave `STATE_ACTIVE` should be refreshed on server.
+    pub runtime_props_dirty: bool
+    /// `true` when `WorldWrite.block_set_shape_override` should be pushed on server.
+    pub shape_dirty: bool
+    /// Session-only client-side `Gpu.set_block_materials` overrides applied for `adaptRenderer`.
+    pub client_mimics: Vec<ClientMimicEntry>
+    /// `true` when `sync_grave_mimics` should reconcile `client_mimics` with `client_renders`.
+    pub client_mimics_dirty: bool
+    /// Client tick counter for periodic `adaptRenderer` block-under checks.
+    pub client_mimic_tick: u32
 }
 
 /// 8-byte state anchor wrapping `std.Box<LiveState>`.
@@ -99,12 +113,19 @@ pub fn new_state_anchor() -> StateAnchor {
             synced_cfg: synced
             client_renders: Vec.new<GraveRenderEntry>()
             client_sent_prio: false
-            grave_state_cache: [0u32; 8]
+            grave_state_cache: [0u32; 16]
             render_scratch: render_scratch_new()
             s2c_buf: Vec.filled<u8>(NET_S2C_MAX_BYTES, 0u8)
             ui: move ui
             cfg_save_pending: false
             local_has_death_sight: false
+            grave_shape_boxes: Vec.new<marrow.BlockShapeBox>()
+            last_data_rev: 0u64
+            runtime_props_dirty: true
+            shape_dirty: false
+            client_mimics: Vec.new<ClientMimicEntry>()
+            client_mimics_dirty: false
+            client_mimic_tick: 0u32
         })
     }
 }
@@ -214,13 +235,24 @@ priv fn base_block_id_hash(state_name: str) -> u64 {
     }
 }
 
-priv fn resolve_grave_state_id(mut st: LiveState, facing: Facing, waterlogged: bool) -> u32 needs { marrow.WorldRead, marrow.Data } {
-    let idx: u64 = facing_to_u8(facing).to_u64() * 2u64 + (if waterlogged { 1u64 } else { 0u64 })
+priv fn resolve_grave_state_id(mut st: LiveState, facing: Facing, waterlogged: bool, active: bool) -> u32 needs { marrow.WorldRead, marrow.Data } {
+    let idx: u64 = facing_to_u8(facing).to_u64() * 4u64
+        + (if active { 2u64 } else { 0u64 })
+        + (if waterlogged { 1u64 } else { 0u64 })
     if st.grave_state_cache[idx] != 0u32 {
         return st.grave_state_cache[idx]
     }
-    let nm: str = grave_state_name(facing, waterlogged)
+    let nm: str = grave_state_name(facing, waterlogged, active)
     if marrow.WorldRead.block_state_id(nm) is .Some(sid) {
+        st.grave_state_cache[idx] = sid
+        return sid
+    }
+    // Also probe registration-order property string if host does not sort properties alphabetically.
+    let fnm: str = facing_name(facing)
+    let wl: str = if waterlogged { "true" } else { "false" }
+    let ac: str = if active { "true" } else { "false" }
+    let alt: str = "yigd:grave[facing=$fnm,waterlogged=$wl,active=$ac]"
+    if marrow.WorldRead.block_state_id(alt) is .Some(sid) {
         st.grave_state_cache[idx] = sid
         return sid
     }
@@ -237,7 +269,7 @@ priv fn is_grave_state_id(st: LiveState, state_id: u32) -> bool needs { marrow.W
     if state_id == 0u32 || state_id == marrow.BLOCK_UNLOADED {
         return false
     }
-    for i in 0u64..8u64 {
+    for i in 0u64..16u64 {
         if st.grave_state_cache[i] != 0u32 && st.grave_state_cache[i] == state_id {
             return true
         }
@@ -482,6 +514,285 @@ priv fn load_custom_data_assets(mut st: LiveState) needs { marrow.Assets } {
     }
 }
 
+priv fn read_death_event_text(kind: u8) -> str needs { marrow.WorldRead } {
+    let probe: [u8; 0] = []
+    let n: i64 = marrow.WorldRead.death_event_text(kind, mut probe)
+    if n <= 0i64 {
+        return ""
+    }
+    let len: u64 = if n.to_u64() > marrow.DEATH_TEXT_MAX_BYTES { marrow.DEATH_TEXT_MAX_BYTES } else { n.to_u64() }
+    let buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    let sl: [u8] = buf.items.slice_mut(0u64, len)
+    let got: i64 = marrow.WorldRead.death_event_text(kind, mut sl)
+    if got <= 0i64 {
+        return ""
+    }
+    let use_n: u64 = if got.to_u64() < len { got.to_u64() } else { len }
+    match (try std.text.from_utf8_slice(buf.view_of()[0u64..use_n])) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn read_world_border_bounds(dim: i32) -> Option<BorderBounds> needs { marrow.WorldRead } {
+    match marrow.WorldRead.world_border(dim) {
+        .Some(wb) => .Some(border_bounds_from_info(wb)),
+        .None => .None,
+    }
+}
+
+priv fn read_top_server_data_text(id: str, stack_depth: u32) -> Option<str> needs { marrow.Data } {
+    if stack_depth == 0u32 {
+        return .None
+    }
+    let top_idx: u32 = stack_depth - 1u32
+    let probe: [u8; 0] = []
+    let n: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, id, top_idx, mut probe)
+    if n <= 0i64 || n > 262_144i64 {
+        return .None
+    }
+    let len: u64 = n.to_u64()
+    let buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    let sl: [u8] = buf.items.slice_mut(0u64, len)
+    let got: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, id, top_idx, mut sl)
+    if got != n {
+        return .None
+    }
+    match (try std.text.from_utf8_slice(buf.view_of())) {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn parse_stack_depth_for(listing: str, target_id: str) -> u32 {
+    let lines: Vec<str> = listing.split("\n")
+    for i in 0u64..lines.len() {
+        let ln: str = lines[i].trim()
+        if ln.is_empty() { continue }
+        if (try ln.find("\t")) is .Ok(ti) {
+            let id_part: str = ln[0u64..ti].trim()
+            if id_part == target_id {
+                let d_part: str = ln[(ti + 1u64)..ln.len()].trim()
+                let dvo: Option<u64> = try std.num.parse_u64(d_part)
+                if dvo is .Some(dv) {
+                    if dv > 0u64 && dv <= 1024u64 {
+                        return dv.to_u32()
+                    }
+                }
+            }
+        }
+    }
+    0u32
+}
+
+/// Loads `graveyard.json`, `grave_areas.json`, and `grave_shape.json` from bundled assets,
+/// then overlays the highest-precedence layer from the active server `ResourceManager` stack.
+priv fn load_custom_data_live(mut st: LiveState) needs { marrow.Assets, marrow.Data } {
+    st.graveyard = graveyard_empty()
+    st.override_areas = override_areas_default()
+    let prev_custom: bool = !st.grave_shape_boxes.is_empty()
+    st.grave_shape_boxes.clear()
+    load_custom_data_assets(mut st)
+
+    let probe: [u8; 0] = []
+    let ln: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, "custom", ".json", mut probe)
+    if ln > 0i64 && ln <= 262_144i64 {
+        let len: u64 = ln.to_u64()
+        let buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+        let sl: [u8] = buf.items.slice_mut(0u64, len)
+        if marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, "custom", ".json", mut sl) == ln {
+            if (try std.text.from_utf8_slice(buf.view_of())) is .Ok(listing) {
+                let gy_d: u32 = parse_stack_depth_for(listing, "yigd:custom/graveyard.json")
+                if gy_d > 0u32 {
+                    if read_top_server_data_text("yigd:custom/graveyard.json", gy_d) is .Some(txt) {
+                        if parse_graveyard_json(txt) is .Some(gy) {
+                            st.graveyard = move gy
+                        }
+                    }
+                }
+                let ga_d: u32 = parse_stack_depth_for(listing, "yigd:custom/grave_areas.json")
+                if ga_d > 0u32 {
+                    if read_top_server_data_text("yigd:custom/grave_areas.json", ga_d) is .Some(txt) {
+                        if parse_grave_areas_json(txt) is .Some(ga) {
+                            st.override_areas = move ga
+                        }
+                    }
+                }
+                let gs_d: u32 = parse_stack_depth_for(listing, "yigd:custom/grave_shape.json")
+                if gs_d > 0u32 {
+                    if read_top_server_data_text("yigd:custom/grave_shape.json", gs_d) is .Some(txt) {
+                        if parse_grave_shape_json(txt) is .Some(boxes) {
+                            if !grave_shape_is_default(boxes.view_of()) {
+                                st.grave_shape_boxes = move boxes
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if prev_custom || !st.grave_shape_boxes.is_empty() {
+        st.shape_dirty = true
+    }
+}
+
+/// Applies runtime `MarrowItem` overrides (`useDuration`, `isEnabled`) and `yigd:grave` shape override.
+priv fn apply_server_item_and_shape_props(mut st: LiveState) needs { marrow.WorldWrite } {
+    let sc: ScrollConfig = st.cfg.extra.death_scroll
+    let ut: i32 = if sc.use_time > 0i32 {
+        if sc.use_time > marrow.ITEM_USE_DURATION_MAX_TICKS { marrow.ITEM_USE_DURATION_MAX_TICKS } else { sc.use_time }
+    } else {
+        0i32
+    }
+    let _: bool = marrow.WorldWrite.item_set_runtime_props(
+        st.hashes.death_scroll,
+        marrow.ITEM_RT_USE_DURATION | marrow.ITEM_RT_ENABLED,
+        ut,
+        sc.enabled,
+    )
+    let _: bool = marrow.WorldWrite.item_set_runtime_props(
+        st.hashes.grave_key,
+        marrow.ITEM_RT_ENABLED,
+        -1i32,
+        st.cfg.extra.grave_keys.enabled,
+    )
+    if st.shape_dirty {
+        let _: bool = marrow.WorldWrite.block_set_shape_override(st.hashes.grave, st.grave_shape_boxes.view_of())
+        st.shape_dirty = false
+    }
+}
+
+/// Syncs `STATE_ACTIVE` (`BLK_UNBREAKABLE_WHEN_ACTIVE`) on all loaded placed graves to match `on_break`.
+priv fn sync_loaded_grave_active_states(mut st: LiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let want_unclaimed_active: bool = !st.cfg.grave.retrieve_methods.on_break
+    let n: u64 = st.store.graves.len()
+    for i in 0u64..n {
+        if !st.store.graves[i].block_placed { continue }
+        let gdim: i32 = st.store.graves[i].dim
+        let gpos: BlockCoord = st.store.graves[i].pos
+        if !marrow.WorldRead.is_loaded(gdim, floor_div16(gpos.x), floor_div16(gpos.z)) { continue }
+        let cur: u32 = marrow.WorldRead.get_block(gdim, gpos.x, gpos.y, gpos.z)
+        if cur == marrow.BLOCK_UNLOADED || !is_grave_state_id(st, cur) { continue }
+        let want_active: bool = st.store.graves[i].status == .Unclaimed && want_unclaimed_active
+        let fc: Facing = st.store.graves[i].facing
+        let wl: bool = st.store.graves[i].waterlogged
+        let want_sid: u32 = resolve_grave_state_id(mut st, fc, wl, want_active)
+        if want_sid != 0u32 && want_sid != cur {
+            marrow.WorldWrite.set_block(gdim, gpos.x, gpos.y, gpos.z, want_sid)
+        }
+    }
+}
+
+/// Enriches a stack returned from `accessories.api.v1` with enchantment/tag/component flags
+/// and promotes its `meta_id` into the persistent Blood-range table.
+priv fn enrich_compat_stack(mut st: LiveState, raw_s: StoredStack) -> StoredStack needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if stored_is_empty(raw_s) {
+        return raw_s
+    }
+    let s: StoredStack = raw_s
+    let h: CachedHashes = st.hashes
+    let ih: u64 = s.item_hash
+    let raw_mid: u32 = s.meta_id
+    let flags: u16 = s.flags
+    let sb_lvl: u8 = s.soulbound_level
+    if marrow.WorldRead.item_details_for(ih, raw_mid) is .Some(det) {
+        if det.max_stack >= 1u32 && det.max_stack <= 99u32 { s.max_stack = det.max_stack.to_u16() }
+        s.damage = det.damage
+        s.max_damage = det.max_damage
+        if (det.flags & marrow.ITEM_FLAG_GLINT) != 0u32 { flags = flags | SF_GLINT }
+        if (det.flags & marrow.ITEM_FLAG_CUSTOM_NAME) != 0u32 { flags = flags | SF_CUSTOM_NAME }
+        if (det.flags & marrow.ITEM_FLAG_PREVENT_ARMOR_CHANGE) != 0u32 { flags = flags | SF_BINDING }
+        if (det.flags & marrow.ITEM_FLAG_PREVENT_EQUIPMENT_DROP) != 0u32 { flags = flags | SF_VANISHING }
+        if (det.flags & marrow.ITEM_FLAG_STORED_ENCHANTS) != 0u32 && ih == h.enchanted_book {
+            flags = flags | SF_STORED_ENCHANTS_ONLY
+        }
+    }
+    if raw_mid != 0u32 && raw_mid != META_ID_INVALID {
+        let enchs: [marrow.ItemEnchantment; 32] = [marrow.ItemEnchantment { hash: 0u64, level: 0u32 }; 32]
+        let ec: u32 = marrow.WorldRead.item_enchantments_for(ih, raw_mid, mut enchs)
+        let en: u64 = if ec.to_u64() > 32u64 { 32u64 } else { ec.to_u64() }
+        for i in 0u64..en {
+            let eh: u64 = enchs[i].hash
+            let el: u32 = enchs[i].level
+            if el == 0u32 { continue }
+            let ek: resource.ResourceKey = resource.key_from_bits(eh)
+            if eh == h.ench_vanishing || marrow.Data.tag_has(h.tag_ench_vanishing, ek) { flags = flags | SF_VANISHING }
+            if eh == h.ench_soulbound || marrow.Data.tag_has(h.tag_ench_soulbound, ek) {
+                flags = flags | SF_SOULBOUND
+                let lv8: u8 = if el > 255u32 { 255u8 } else { el.to_u8() }
+                if lv8 > sb_lvl { sb_lvl = lv8 }
+            }
+            if eh == h.ench_binding { flags = flags | SF_BINDING }
+        }
+        if marrow.WorldRead.item_container_info(raw_mid) is .Some(ci) {
+            if (ci.flags & (marrow.CONTAINER_INFO_HAS_CONTAINER | marrow.CONTAINER_INFO_HAS_BUNDLE)) != 0u32 {
+                flags = flags | SF_CONTAINER
+            }
+        }
+        let cd_h: u64 = component.component_key_hash(component.KEY_CUSTOM_DATA)
+        let cd_buf: [u8; 512] = [0u8; 512]
+        let cd_n: i64 = marrow.WorldRead.component_read(raw_mid, cd_h, mut cd_buf)
+        if cd_n > 0i64 && cd_n <= 512i64 {
+            if custom_data_has_keep_ivy(cd_buf[0u64..cd_n.to_u64()]) {
+                flags = flags | SF_KEEP_IVY
+            }
+        }
+        s.meta_id = persist_meta_id(mut st, raw_mid)
+    }
+    let ik: resource.ResourceKey = resource.key_from_bits(ih)
+    if marrow.Data.tag_has(h.tag_natural_soulbound, ik) { flags = flags | SF_NATURAL_SOULBOUND }
+    if marrow.Data.tag_has(h.tag_natural_vanishing, ik) { flags = flags | SF_NATURAL_VANISHING }
+    if marrow.Data.tag_has(h.tag_loss_immune, ik) { flags = flags | SF_LOSS_IMMUNE }
+    if marrow.Data.tag_has(h.tag_grave_incompatible, ik) { flags = flags | SF_GRAVE_INCOMPATIBLE }
+    s.flags = flags
+    s.soulbound_level = sb_lvl
+    s
+}
+
+/// Restores `compat` entries via `accessories.api.v1` when enabled & loaded, folding any
+/// overflow (or all entries if absent) into `slots` and `overflow` without voiding.
+priv fn restore_compat_or_fold(
+    enable_acc: bool,
+    player_uuid: Uuid128,
+    entries: [CompatSlotEntry],
+    mut slots: Vec<StoredStack>,
+    mut overflow: Vec<StoredStack>,
+    merge: bool,
+) needs { marrow.Core } {
+    if entries.is_empty() {
+        return
+    }
+    let rem: Vec<CompatSlotEntry> = if enable_acc {
+        acc_restore_slots_live(player_uuid, entries)
+    } else {
+        let v: Vec<CompatSlotEntry> = Vec.with_capacity<CompatSlotEntry>(entries.len())
+        for i in 0u64..entries.len() { v.push(entries[i]) }
+        v
+    }
+    for i in 0u64..rem.len() {
+        let left: StoredStack = insert_stack_into_main(mut slots, rem[i].item.stack, merge)
+        if !stored_is_empty(left) {
+            overflow.push(left)
+        }
+    }
+}
+
+priv fn spawn_xp_orbs_at(dim: i32, pos: marrow.Vec3d, amount: i32) -> bool needs { marrow.WorldWrite } {
+    if amount <= 0i32 {
+        return false
+    }
+    marrow.WorldWrite.spawn_xp_orb(dim, pos, amount)
+}
+
+priv fn intern_crafted_patch(mut st: LiveState, base_mid: u32, raw: [u8]) -> u32 needs { marrow.WorldWrite } {
+    let safe_base: u32 = if base_mid == META_ID_INVALID { 0u32 } else { base_mid }
+    let merged: u32 = marrow.WorldWrite.component_merge(safe_base, raw)
+    if merged != 0u32 && merged != META_ID_INVALID {
+        return merged
+    }
+    intern_and_push_patch(mut st, raw)
+}
+
 // ---------------------------------------------------------------------------
 // Inventory capture, writeback, and item dropping
 // ---------------------------------------------------------------------------
@@ -518,6 +829,8 @@ priv fn capture_player_slot(
         max_dmg = det.max_damage
         if (det.flags & marrow.ITEM_FLAG_GLINT) != 0u32 { flags = flags | SF_GLINT }
         if (det.flags & marrow.ITEM_FLAG_CUSTOM_NAME) != 0u32 { flags = flags | SF_CUSTOM_NAME }
+        if (det.flags & marrow.ITEM_FLAG_PREVENT_ARMOR_CHANGE) != 0u32 { flags = flags | SF_BINDING }
+        if (det.flags & marrow.ITEM_FLAG_PREVENT_EQUIPMENT_DROP) != 0u32 { flags = flags | SF_VANISHING }
         if (det.flags & marrow.ITEM_FLAG_STORED_ENCHANTS) != 0u32 && ih == h.enchanted_book {
             flags = flags | SF_STORED_ENCHANTS_ONLY
         }
@@ -528,6 +841,8 @@ priv fn capture_player_slot(
             max_dmg = det.max_damage
             if (det.flags & marrow.ITEM_FLAG_GLINT) != 0u32 { flags = flags | SF_GLINT }
             if (det.flags & marrow.ITEM_FLAG_CUSTOM_NAME) != 0u32 { flags = flags | SF_CUSTOM_NAME }
+            if (det.flags & marrow.ITEM_FLAG_PREVENT_ARMOR_CHANGE) != 0u32 { flags = flags | SF_BINDING }
+            if (det.flags & marrow.ITEM_FLAG_PREVENT_EQUIPMENT_DROP) != 0u32 { flags = flags | SF_VANISHING }
             if (det.flags & marrow.ITEM_FLAG_STORED_ENCHANTS) != 0u32 && ih == h.enchanted_book {
                 flags = flags | SF_STORED_ENCHANTS_ONLY
             }
@@ -1033,9 +1348,13 @@ priv fn find_safe_grave_pos_live(
 ) -> Option<(i32, str, BlockCoord, Facing, bool)> needs { marrow.WorldRead, marrow.Data, marrow.Core } {
     let (min_y, max_y, _, _) = get_world_bounds(dim)
     let cfg_min: i32 = config_min_grave_y(st.cfg, dim_name, min_y)
-    // World border query is tracked in `GAP-YIGD-06`; pass `.None` until `WorldRead.world_border` lands.
+    let border: Option<BorderBounds> = if st.cfg.grave.generate_only_within_border {
+        read_world_border_bounds(dim)
+    } else {
+        .None
+    }
     let origin: BlockCoord = clamp_initial_grave_pos(
-        raw_pos, min_y, max_y, cfg_min, st.cfg.grave.generate_grave_in_void, .None,
+        raw_pos, min_y, max_y, cfg_min, st.cfg.grave.generate_grave_in_void, border,
     )
 
     // End exit-portal / dragon-egg protection (matches upstream `GraveComponent.findGravePos`).
@@ -1113,6 +1432,9 @@ priv fn find_safe_grave_pos_live(
                 z: origin.z + offs[i].z
             }
             if cand.y < min_y || cand.y > max_y { continue }
+            if border is .Some(bb) {
+                if !border_contains(bb, cand) { continue }
+            }
             let cp: CellProbe = probe_cell(st, dim, cand, min_y, max_y)
             if can_place_grave_at(cp, pass, st.cfg.grave.use_soft_block_whitelist, st.cfg.grave.use_strict_block_blacklist) {
                 return .Some((dim, dim_name.clone(), cand, default_facing, cp.is_water_source))
@@ -1152,7 +1474,7 @@ priv fn remove_grave_block_live(
     was_grave
 }
 
-priv fn drop_grave_items_live(st: LiveState, g: GraveRecord, notify_pid: u32) needs { marrow.WorldWrite } {
+priv fn drop_grave_items_live(st: LiveState, g: GraveRecord, _notify_pid: u32) -> bool needs { marrow.WorldWrite } {
     let dpos: marrow.Vec3d = marrow.Vec3d {
         x: g.pos.x.to_f64() + 0.5f64
         y: g.pos.y.to_f64() + 0.5f64
@@ -1170,10 +1492,10 @@ priv fn drop_grave_items_live(st: LiveState, g: GraveRecord, notify_pid: u32) ne
             drop_stored_at(st, g.dim, dpos, gi.stack)
         }
     }
-    if g.exp.stored_xp > 0i32 && !g.xp_claimed && notify_pid != 0u32 {
-        let xp: i32 = g.exp.stored_xp
-        send_msg(notify_pid, "Stored XP ($xp) retained in grave backup (XP orb spawning pending core support)")
+    if g.exp.stored_xp > 0i32 && !g.xp_claimed {
+        return spawn_xp_orbs_at(g.dim, dpos, g.exp.stored_xp)
     }
+    false
 }
 
 priv fn apply_grave_to_player_live(
@@ -1185,7 +1507,7 @@ priv fn apply_grave_to_player_live(
     grant_xp: bool,
     drop_pos: marrow.Vec3d,
     extra_grave_block: bool,
-) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let pu: Uuid128 = get_player_uuid(player_id)
     let pdim: i32 = marrow.WorldRead.player_dim(player_id)
     let prio: ClaimPriority = store_get_priority(st.store, st.cfg, pu, is_owner)
@@ -1200,14 +1522,14 @@ priv fn apply_grave_to_player_live(
     )
     let slots: Vec<StoredStack> = out.slots
     let overflow: Vec<StoredStack> = out.overflow
-    // Until `Core.service_call` (`GAP-ACC-01` / `GAP-YIGD-12`) lands, any stored compat
-    // entries are safely folded into the player's main inventory or dropped (never voided).
-    for i in 0u64..out.compat_to_restore.len() {
-        let left: StoredStack = insert_stack_into_main(mut slots, out.compat_to_restore[i].item.stack, st.cfg.grave.merge_stacks_on_retrieve)
-        if !stored_is_empty(left) {
-            overflow.push(left)
-        }
-    }
+    restore_compat_or_fold(
+        st.cfg.compat.enable_accessories_compat,
+        pu,
+        out.compat_to_restore.view_of(),
+        mut slots,
+        mut overflow,
+        st.cfg.grave.merge_stacks_on_retrieve,
+    )
     if extra_grave_block {
         let gb: StoredStack = StoredStack {
             item_hash: st.hashes.grave, meta_id: 0u32, count: 1u32, max_stack: 64u16,
@@ -1335,7 +1657,9 @@ priv fn claim_grave_live(
             mut st, player_id, g, filter_grave_only(), !dec.is_robbery, grant_xp, ppos, st.cfg.grave.drop_grave_block,
         )
     } else {
-        drop_grave_items_live(st, g, player_id)
+        if drop_grave_items_live(st, g, player_id) {
+            st.store.graves[gi].xp_claimed = true
+        }
         if st.cfg.grave.drop_grave_block {
             drop_stored_at(st, g.dim, gcenter, StoredStack {
                 item_hash: st.hashes.grave, meta_id: 0u32, count: 1u32, max_stack: 64u16,
@@ -1350,6 +1674,11 @@ priv fn claim_grave_live(
             let _: bool = remove_grave_block_live(st, g.dim, g.pos, g.previous_state, true)
         }
     } else if st.store.graves[gi].block_placed {
+        // Persistent claimed memorial grave becomes mineable (0.8f hardness, `active=false`).
+        let msid: u32 = resolve_grave_state_id(mut st, g.facing, g.waterlogged, false)
+        if msid != 0u32 {
+            marrow.WorldWrite.set_block(g.dim, g.pos.x, g.pos.y, g.pos.z, msid)
+        }
         broadcast_s2c(st.hashes, .RenderUpsert { entry: render_entry_from_grave(st.store.graves[gi]) })
     }
 
@@ -1373,6 +1702,18 @@ priv fn claim_grave_live(
     }
 
     let cname: str = marrow.WorldRead.player_name(player_id)
+    if st.cfg.grave.random_spawn.percent_spawn_chance > 0i32 && !st.cfg.grave.random_spawn.spawn_entity.is_empty() {
+        let roll: i32 = rng_bound(mut st.rng_state, 100u64).to_i32()
+        if roll < st.cfg.grave.random_spawn.percent_spawn_chance {
+            let th: u64 = content.canonical_parse_hash(st.cfg.grave.random_spawn.spawn_entity)
+            let looter_uuid: Uuid128 = get_player_uuid(player_id)
+            let snbt: str = format_random_spawn_nbt(st.cfg.grave.random_spawn.spawn_nbt, g.owner_name, g.owner_uuid, cname, looter_uuid)
+            if th != 0u64 && marrow.snbt_lexical_bounds_ok(snbt) {
+                let spos: marrow.Vec3d = marrow.Vec3d { x: g.pos.x.to_f64() + 0.5f64, y: g.pos.y.to_f64(), z: g.pos.z.to_f64() + 0.5f64 }
+                let _: ai.EntityId = marrow.WorldWrite.spawn_entity_nbt(g.dim, spos, th, snbt)
+            }
+        }
+    }
     marrow.Core.log(.Info, "yigd: $cname claimed grave of ${g.owner_name} at ${g.pos.x}, ${g.pos.y}, ${g.pos.z} (${g.dim_name})")
     st.dirty = true
     save_all_blobs(mut st)
@@ -1386,7 +1727,7 @@ priv fn handle_evicted_graves(mut st: LiveState, evicted: Vec<GraveRecord>) need
             let _: bool = remove_grave_block_live(st, eg.dim, eg.pos, eg.previous_state, false)
         }
         if eg.status == .Unclaimed && st.cfg.grave.drop_from_oldest_when_deleted {
-            drop_grave_items_live(st, eg, 0u32)
+            let _: bool = drop_grave_items_live(st, eg, 0u32)
         }
     }
 }
@@ -1402,7 +1743,9 @@ priv fn on_grave_destroyed_live(mut st: LiveState, gi: u64) needs { marrow.Core,
         send_tr(owner_pid, "text.yigd.message.grave_destroyed")
     }
     if st.cfg.grave.drop_items_if_destroyed {
-        drop_grave_items_live(st, g, owner_pid)
+        if drop_grave_items_live(st, g, owner_pid) {
+            st.store.graves[gi].xp_claimed = true
+        }
     }
     st.dirty = true
     save_all_blobs(mut st)
@@ -1439,12 +1782,14 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
 }
 
 /// Reloads `config/yigd.bcfg` and broadcasts updated `SyncConfig` caps to online players.
-pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.WorldRead, marrow.Net } {
+pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.Data, marrow.WorldRead, marrow.Net } {
     let .Some(lease) = claim_state() else { return }
     defer marrow.state_release<StateAnchor>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
     sl[0u64].cfg = config_load()
-    load_custom_data_assets(mut sl[0u64])
+    load_custom_data_live(mut sl[0u64])
+    sl[0u64].runtime_props_dirty = true
+    sl[0u64].client_mimics_dirty = true
     if sl[0u64].ui.active != .Config {
         sl[0u64].ui.cfg_draft = config_clone(sl[0u64].cfg)
     }
@@ -1455,18 +1800,25 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Assets, marro
 }
 
 /// Loads checksummed `SAVE_KEY_META` and `SAVE_KEY_MAIN` blobs and always clears session UI.
-pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldWrite, marrow.Assets } {
+pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldWrite, marrow.Assets, marrow.Data } {
     let .Some(lease) = claim_state() else { return }
     defer marrow.state_release<StateAnchor>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
     sl[0u64].cfg = config_load()
-    load_custom_data_assets(mut sl[0u64])
+    sl[0u64].grave_shape_boxes.clear()
+    sl[0u64].shape_dirty = false
+    load_custom_data_live(mut sl[0u64])
+    sl[0u64].last_data_rev = marrow.Data.data_revision()
+    apply_server_item_and_shape_props(mut sl[0u64])
+    sl[0u64].runtime_props_dirty = true
     clear_session_ui(mut sl[0u64])
     sl[0u64].client_renders.clear()
+    sl[0u64].client_mimics.clear()
+    sl[0u64].client_mimics_dirty = true
     sl[0u64].last_ground.clear()
     sl[0u64].scroll_cooldowns.clear()
     sl[0u64].step_throttle.clear()
-    sl[0u64].grave_state_cache = [0u32; 8]
+    sl[0u64].grave_state_cache = [0u32; 16]
     sl[0u64].client_sent_prio = false
     sl[0u64].render_sync_needed = true
     sl[0u64].dirty = false
@@ -1598,6 +1950,18 @@ pub fn on_player_death(ev: marrow.PlayerDeathEvent) needs {
             inv.items[i] = GraveItem { stack: s, drop_rule: .PutInGrave }
         }
     }
+    // Extract equipped `accessories` death drops via `accessories.api.v1` when loaded.
+    if sl[0u64].cfg.compat.enable_accessories_compat && !uuid_is_zero(owner_uuid) {
+        let acc_def: DropRule = sl[0u64].cfg.compat.default_accessories_drop_rule
+        let extracted: Vec<CompatSlotEntry> = acc_extract_death_drops_live(owner_uuid, false, acc_def)
+        for i in 0u64..extracted.len() {
+            let ce: CompatSlotEntry = extracted[i]
+            ce.item.stack = enrich_compat_stack(mut sl[0u64], ce.item.stack)
+            if !stored_is_empty(ce.item.stack) && inv.compat.len() < MAX_COMPAT_ITEMS {
+                inv.compat.push(ce)
+            }
+        }
+    }
     let (xp_lvl, xp_prog, xp_raw_total) = marrow.WorldRead.player_xp(pid)
     let orig_xp: i32 = total_xp_from_level_progress(xp_lvl, xp_prog)
     let (stored_xp, kept_xp) = compute_death_xp_split(
@@ -1606,7 +1970,7 @@ pub fn on_player_death(ev: marrow.PlayerDeathEvent) needs {
     )
 
     // Clear player inventory and XP synchronously (drained by `dispatchPlayerLife` before `dropAllDeathLoot`).
-    // Also request `Core.suppress_vanilla_drops()` for atomic suppression once `GAP-YIGD-01` lands.
+    // Request `Core.suppress_vanilla_drops()` so `ServerPlayer.die` skips `dropAllDeathLoot` (including re-entrant `/kill` and `CMD_APPLY_DAMAGE`).
     marrow.Core.suppress_vanilla_drops()
     if had_any_slot {
         for i in 0u64..INV_TOTAL_SIZE {
@@ -1675,6 +2039,41 @@ pub fn on_player_death(ev: marrow.PlayerDeathEvent) needs {
         inv.items[i] = GraveItem { stack: st_item, drop_rule: rr.rule }
     }
 
+    if !inv.compat.is_empty() {
+        let acc_base: DropRule = if sl[0u64].cfg.compat.default_accessories_drop_rule == .PutInGrave {
+            base_rule
+        } else {
+            sl[0u64].cfg.compat.default_accessories_drop_rule
+        }
+        for i in 0u64..inv.compat.len() {
+            let cs: StoredStack = inv.compat[i].item.stack
+            if stored_is_empty(cs) { continue }
+            let rr: ResolvedRule = resolve_drop_rule(sl[0u64].cfg, cs, -1i32, acc_base)
+            if rr.strip_keep_ivy && cs.meta_id != 0u32 {
+                if lookup_mcp1_bytes(sl[0u64], cs.meta_id) is .Some(raw) {
+                    if strip_keep_ivy_in_mcp1(raw.view_of()) is .Some(nraw) {
+                        cs.meta_id = intern_and_push_patch(mut sl[0u64], nraw.view_of())
+                        cs.flags = cs.flags & (~SF_KEEP_IVY)
+                    }
+                }
+            }
+            if rr.decrement_soulbound && cs.meta_id != 0u32 {
+                if lookup_mcp1_bytes(sl[0u64], cs.meta_id) is .Some(raw) {
+                    if decrement_soulbound_in_mcp1(raw.view_of()) is .Some(nraw) {
+                        cs.meta_id = intern_and_push_patch(mut sl[0u64], nraw.view_of())
+                        if cs.soulbound_level <= 1u8 {
+                            cs.soulbound_level = 0u8
+                            cs.flags = cs.flags & (~SF_SOULBOUND)
+                        } else {
+                            cs.soulbound_level -= 1u8
+                        }
+                    }
+                }
+            }
+            inv.compat[i].item = GraveItem { stack: cs, drop_rule: rr.rule }
+        }
+    }
+
     // Apply `itemLoss` BEFORE extracting soulbound and dropping `Drop` items (no dupe when `canLoseSoulbound=true`).
     if sl[0u64].cfg.inventory.item_loss.enabled {
         apply_item_loss(sl[0u64].cfg.inventory.item_loss, mut inv, mut sl[0u64].rng_state)
@@ -1684,6 +2083,11 @@ pub fn on_player_death(ev: marrow.PlayerDeathEvent) needs {
     for i in 0u64..inv.items.len() {
         if !stored_is_empty(inv.items[i].stack) && inv.items[i].drop_rule == .Drop {
             drop_stored_at(sl[0u64], ev.dim, ev.pos, inv.items[i].stack)
+        }
+    }
+    for i in 0u64..inv.compat.len() {
+        if !stored_is_empty(inv.compat[i].item.stack) && inv.compat[i].item.drop_rule == .Drop {
+            drop_stored_at(sl[0u64], ev.dim, ev.pos, inv.compat[i].item.stack)
         }
     }
 
@@ -1720,7 +2124,14 @@ pub fn on_player_death(ev: marrow.PlayerDeathEvent) needs {
     let seq: u64 = sl[0u64].store.next_seq
     sl[0u64].store.next_seq = seq + 1u64
     let gid: Uuid128 = uuid_next(mut sl[0u64].rng_state, seq)
-    let dmsg: str = truncate_utf8(format_death_message(owner_name, ev.damage_type_hash, attacker_name), MAX_TEXT_BYTES)
+    let live_dmsg: str = read_death_event_text(marrow.DEATH_TEXT_PLAIN)
+    let live_msg_id: str = read_death_event_text(marrow.DEATH_TEXT_MSG_ID)
+    let dmsg_raw: str = if !live_dmsg.is_empty() {
+        live_dmsg
+    } else {
+        format_death_message(owner_name, ev.damage_type_hash, attacker_name)
+    }
+    let dmsg: str = truncate_utf8(dmsg_raw, MAX_TEXT_BYTES)
 
     let rec: GraveRecord = GraveRecord {
         grave_id: gid
@@ -1746,7 +2157,7 @@ pub fn on_player_death(ev: marrow.PlayerDeathEvent) needs {
 
     let can_gen: bool = allow_grave_generation(
         sl[0u64].cfg, sl[0u64].store, owner_uuid, dim_name, raw_gpos.y, min_y,
-        ev.damage_type_hash, grave_is_grave_empty(rec),
+        ev.damage_type_hash, live_msg_id, grave_is_grave_empty(rec),
     )
     if can_gen && sl[0u64].cfg.grave.require_item {
         let req_h: u64 = content.canonical_parse_hash(sl[0u64].cfg.grave.required_item)
@@ -1765,10 +2176,18 @@ pub fn on_player_death(ev: marrow.PlayerDeathEvent) needs {
                     rec.inventory.items[i].drop_rule = .Drop
                 }
             }
+            for i in 0u64..rec.inventory.compat.len() {
+                if !stored_is_empty(rec.inventory.compat[i].item.stack) && rec.inventory.compat[i].item.drop_rule == .PutInGrave {
+                    drop_stored_at(sl[0u64], ev.dim, ev.pos, rec.inventory.compat[i].item.stack)
+                    rec.inventory.compat[i].item.drop_rule = .Drop
+                }
+            }
         }
         if !sl[0u64].cfg.grave.store_xp && rec.exp.stored_xp > 0i32 {
-            // Do not silently void XP while `WorldWrite.spawn_xp_orb` (PR #501) is pending.
-            marrow.Core.log(.Warn, "yigd: storeXp=false but spawn_xp_orb is pending (GAP-YIGD-03); retaining XP in backup")
+            if spawn_xp_orbs_at(ev.dim, ev.pos, rec.exp.stored_xp) {
+                rec.exp.stored_xp = 0i32
+                rec.xp_claimed = true
+            }
         }
         if sl[0u64].cfg.grave.generate_empty_graves || !grave_is_grave_empty(rec) {
             if find_safe_grave_pos_live(sl[0u64], ev.dim, dim_name, raw_gpos, facing, owner_name) is .Some((pdim, pdnm, ppos, pfac, pwl)) {
@@ -1787,7 +2206,8 @@ pub fn on_player_death(ev: marrow.PlayerDeathEvent) needs {
                 }
                 let prev_sid: u32 = marrow.WorldRead.get_block(pdim, ppos.x, ppos.y, ppos.z)
                 let prev_nm: str = read_block_state_name(prev_sid)
-                let gsid: u32 = resolve_grave_state_id(mut sl[0u64], pfac, pwl)
+                let gactive: bool = !sl[0u64].cfg.grave.retrieve_methods.on_break
+                let gsid: u32 = resolve_grave_state_id(mut sl[0u64], pfac, pwl, gactive)
                 marrow.WorldWrite.set_block(pdim, ppos.x, ppos.y, ppos.z, gsid)
                 rec.dim = pdim
                 rec.dim_name = move pdnm
@@ -1817,6 +2237,17 @@ pub fn on_player_death(ev: marrow.PlayerDeathEvent) needs {
                         rec.inventory.items[i].drop_rule = .Drop
                     }
                 }
+                for i in 0u64..rec.inventory.compat.len() {
+                    if !stored_is_empty(rec.inventory.compat[i].item.stack) && rec.inventory.compat[i].item.drop_rule == .PutInGrave {
+                        drop_stored_at(sl[0u64], ev.dim, ev.pos, rec.inventory.compat[i].item.stack)
+                        rec.inventory.compat[i].item.drop_rule = .Drop
+                    }
+                }
+                if rec.exp.stored_xp > 0i32 && !rec.xp_claimed {
+                    if spawn_xp_orbs_at(ev.dim, ev.pos, rec.exp.stored_xp) {
+                        rec.xp_claimed = true
+                    }
+                }
                 rec.status = .Destroyed
                 marrow.Core.log(.Warn, "yigd: no safe grave position near ${raw_gpos.x}, ${raw_gpos.y}, ${raw_gpos.z}; dropped items and saved backup")
             }
@@ -1827,6 +2258,17 @@ pub fn on_player_death(ev: marrow.PlayerDeathEvent) needs {
             if !stored_is_empty(rec.inventory.items[i].stack) && rec.inventory.items[i].drop_rule == .PutInGrave {
                 drop_stored_at(sl[0u64], ev.dim, ev.pos, rec.inventory.items[i].stack)
                 rec.inventory.items[i].drop_rule = .Drop
+            }
+        }
+        for i in 0u64..rec.inventory.compat.len() {
+            if !stored_is_empty(rec.inventory.compat[i].item.stack) && rec.inventory.compat[i].item.drop_rule == .PutInGrave {
+                drop_stored_at(sl[0u64], ev.dim, ev.pos, rec.inventory.compat[i].item.stack)
+                rec.inventory.compat[i].item.drop_rule = .Drop
+            }
+        }
+        if rec.exp.stored_xp > 0i32 && !rec.xp_claimed {
+            if spawn_xp_orbs_at(ev.dim, ev.pos, rec.exp.stored_xp) {
+                rec.xp_claimed = true
             }
         }
         rec.status = .Destroyed
@@ -1885,10 +2327,14 @@ pub fn on_player_respawn(ev: marrow.PlayerRespawnEvent) needs {
         )
         let slots: Vec<StoredStack> = out.slots
         let ov: Vec<StoredStack> = out.overflow
-        for i in 0u64..out.compat_to_restore.len() {
-            let left: StoredStack = insert_stack_into_main(mut slots, out.compat_to_restore[i].item.stack, true)
-            if !stored_is_empty(left) { ov.push(left) }
-        }
+        restore_compat_or_fold(
+            sl[0u64].cfg.compat.enable_accessories_compat,
+            pu,
+            out.compat_to_restore.view_of(),
+            mut slots,
+            mut ov,
+            true,
+        )
         write_player_slots_or_drop(sl[0u64], pid, ev.dim, ev.pos, slots.view_of())
         for i in 0u64..ov.len() {
             drop_stored_at(sl[0u64], ev.dim, ev.pos, ov[i])
@@ -1925,9 +2371,24 @@ pub fn on_player_respawn(ev: marrow.PlayerRespawnEvent) needs {
     for i in 0u64..ed_n {
         let id_s: str = sl[0u64].cfg.respawn.extra_item_drops[i].item_id.clone()
         let cnt: i32 = sl[0u64].cfg.respawn.extra_item_drops[i].count
+        let nbt_s: str = sl[0u64].cfg.respawn.extra_item_drops[i].item_nbt.trim()
         let ih: u64 = content.canonical_parse_hash(id_s)
         if ih != 0u64 && cnt > 0i32 {
-            give_item_or_drop(mut sl[0u64], pid, ih, 0u32, cnt.to_u32(), 64u16)
+            let emid: u32 = 0u32
+            if !nbt_s.is_empty() && nbt_s != "{}" && marrow.snbt_lexical_bounds_ok(nbt_s) {
+                let got_m: u32 = if nbt_s.contains("\"minecraft:") {
+                    let cm: u32 = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS, nbt_s)
+                    if cm != META_ID_INVALID { cm } else { marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_CUSTOM_DATA, nbt_s) }
+                } else {
+                    marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_CUSTOM_DATA, nbt_s)
+                }
+                if got_m != META_ID_INVALID {
+                    emid = got_m
+                } else {
+                    marrow.Core.log(.Warn, "yigd: ignored invalid extraItemDrops SNBT for $id_s")
+                }
+            }
+            give_item_or_drop(mut sl[0u64], pid, ih, emid, cnt.to_u32(), 64u16)
         }
     }
 
@@ -2044,7 +2505,7 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
 // ---------------------------------------------------------------------------
 
 /// Tracks player-placed decorative graves (custom name + silk-touched skull) and relocated graves.
-pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
     defer marrow.state_release<StateAnchor>(move lease)
@@ -2052,7 +2513,7 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     block_place_on(mut sl[0u64], ev)
 }
 
-priv fn block_place_on(mut st: LiveState, ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+priv fn block_place_on(mut st: LiveState, ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
     let st_nm: str = read_block_state_name(ev.block_state_id)
     if ev.block_hash != st.hashes.grave && !(st_nm == ID_GRAVE || st_nm.starts_with("yigd:grave[")) {
         return
@@ -2082,8 +2543,15 @@ priv fn block_place_on(mut st: LiveState, ev: marrow.EventContext) needs { marro
                 st.store.graves[gi].facing = facing
                 st.store.graves[gi].block_placed = true
                 st.store.graves[gi].place_grace_ticks = 10u8
+                let pwl: bool = st_nm.contains("waterlogged=true")
+                st.store.graves[gi].waterlogged = pwl
                 if st.store.graves[gi].status == .Destroyed {
                     st.store.graves[gi].status = .Unclaimed
+                    let ract: bool = !st.cfg.grave.retrieve_methods.on_break
+                    if ract {
+                        let rsid: u32 = resolve_grave_state_id(mut st, facing, pwl, true)
+                        if rsid != 0u32 { marrow.WorldWrite.set_block(ev.dim, pos.x, pos.y, pos.z, rsid) }
+                    }
                     if find_online_player_by_uuid(st.store.graves[gi].owner_uuid) is .Some(opid) {
                         send_msg(opid, "Your grave has been relocated to X: ${pos.x} / Y: ${pos.y} / Z: ${pos.z} / $dnm")
                     }
@@ -2095,8 +2563,8 @@ priv fn block_place_on(mut st: LiveState, ev: marrow.EventContext) needs { marro
             }
         }
     }
-    // Otherwise record as a decorative grave when it has custom text or a skull.
-    if !gm.custom_name.is_empty() || !uuid_is_zero(gm.skull_uuid) || !gm.skull_name.is_empty() {
+    // Record player-placed decorative graves (for 3D text/skull, Silk Touch, and `adaptRenderer`).
+    {
         let _ = store_remove_deco_at(mut st.store, ev.dim, pos)
         if st.store.deco_graves.len() < HARD_MAX_DECO_GRAVES {
             let d: DecoGrave = DecoGrave {
@@ -2164,7 +2632,8 @@ pub fn on_block_break() needs {
 
     if store_remove_deco_at(mut sl[0u64].store, ev.dim, pos) is .Some(d) {
         broadcast_s2c(sl[0u64].hashes, .RenderRemove { dim: ev.dim, pos })
-        if ev.player_id != 0u32 && !player_is_creative(ev.player_id) {
+        let has_deco_meta: bool = !d.text.is_empty() || !uuid_is_zero(d.skull_uuid) || !d.skull_name.is_empty()
+        if has_deco_meta && ev.player_id != 0u32 && !player_is_creative(ev.player_id) {
             let ts: u16 = held_slot_for_hand(ev.player_id, 0u8)
             if slot_has_silk_touch(sl[0u64].hashes, ev.player_id, ts) {
                 if build_grave_item_patch(uuid_zero(), d.text, d.skull_uuid, d.skull_name) is .Some(raw) {
@@ -2271,23 +2740,55 @@ pub fn on_item_action() needs {
 } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     if ev.player_id == 0u32 { return }
+    let is_crafted: bool = (ev.flags & marrow.EV_FLAG_ITEM_CRAFTED) != 0u32
+    let is_finish: bool = (ev.flags & marrow.EV_FLAG_ITEM_FINISH_USE) != 0u32
     let skip_mask: u32 = marrow.EV_FLAG_ENTITY_INTERACT
-        | marrow.EV_FLAG_ITEM_FINISH_USE
         | marrow.EV_FLAG_ITEM_USE_TICK
         | marrow.EV_FLAG_ITEM_RELEASE_USE
-    if (ev.flags & skip_mask) != 0u32 { return }
+        | marrow.EV_FLAG_ITEM_STACK_ON_ME
+        | marrow.EV_FLAG_ITEM_STACK_ON_OTHER
+    if !is_crafted && (ev.flags & skip_mask) != 0u32 { return }
 
     let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
     defer marrow.state_release<StateAnchor>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
     let pid: u32 = ev.player_id
+    let pu: Uuid128 = get_player_uuid(pid)
+
+    // Auto-bind freshly crafted `yigd:death_scroll` and `yigd:grave_key` to the player's latest unclaimed grave.
+    if is_crafted {
+        if ev.item_hash == sl[0u64].hashes.death_scroll && sl[0u64].cfg.extra.death_scroll.enabled {
+            if store_latest_unclaimed(sl[0u64].store, pu) is .Some(gi) {
+                let gid: Uuid128 = sl[0u64].store.graves[gi].grave_id
+                if build_scroll_patch(gid, .None) is .Some(raw) {
+                    let mid: u32 = intern_crafted_patch(mut sl[0u64], ev.meta_id, raw.view_of())
+                    if mid != 0u32 && mid != META_ID_INVALID {
+                        let _: bool = marrow.WorldWrite.item_crafted_set_meta(mid)
+                    }
+                }
+            }
+        } else if ev.item_hash == sl[0u64].hashes.grave_key && sl[0u64].cfg.extra.grave_keys.enabled {
+            if store_latest_unclaimed(sl[0u64].store, pu) is .Some(gi) {
+                let gid: Uuid128 = sl[0u64].store.graves[gi].grave_id
+                let pnm: str = marrow.WorldRead.player_name(pid)
+                if build_key_patch(gid, pu, pnm) is .Some(raw) {
+                    let mid: u32 = intern_crafted_patch(mut sl[0u64], ev.meta_id, raw.view_of())
+                    if mid != 0u32 && mid != META_ID_INVALID {
+                        let _: bool = marrow.WorldWrite.item_crafted_set_meta(mid)
+                    }
+                }
+            }
+        }
+        return
+    }
+
     let sneaking: bool = (ev.flags & EV_SNEAKING) != 0u32
     let hs: u16 = held_slot_for_hand(pid, ev.hand)
     let held: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, hs)
     if marrow.stack_handle_is_empty(held) { return }
-    let pu: Uuid128 = get_player_uuid(pid)
 
     if ev.item_hash == sl[0u64].hashes.grave_key {
+        if is_finish { return }
         // Let right-clicking a grave with a key fall through to `on_block_interact`.
         if ev.block_hash == sl[0u64].hashes.grave { return }
         if !sl[0u64].cfg.extra.grave_keys.enabled || !sl[0u64].cfg.extra.grave_keys.rebindable || !sneaking {
@@ -2320,7 +2821,7 @@ pub fn on_item_action() needs {
         .Some(raw) => read_scroll_meta(raw.view_of()),
         .None => .None,
     }
-    if sm_opt.is_none() || (sc.rebindable && sneaking) {
+    if !is_finish && (sm_opt.is_none() || (sc.rebindable && sneaking)) {
         if store_latest_unclaimed(sl[0u64].store, pu) is .Some(gi) {
             let gid: Uuid128 = sl[0u64].store.graves[gi].grave_id
             if build_scroll_patch(gid, .None) is .Some(raw) {
@@ -2337,8 +2838,13 @@ pub fn on_item_action() needs {
     }
     let .Some(sm) = sm_opt else { return }
 
-    // Server-enforced cooldown check.
+    // Server-enforced cooldown check (vanilla `ItemCooldowns` + server tick guard).
     let now_tick: u64 = marrow.Core.tick()
+    if marrow.WorldRead.player_item_cooldown(pid, sl[0u64].hashes.death_scroll) > 0.0f32 {
+        send_actionbar_tr(pid, "text.yigd.message.scroll_cooldown")
+        marrow.Core.cancel_event()
+        return
+    }
     for i in 0u64..sl[0u64].scroll_cooldowns.len() {
         if uuid_eq(sl[0u64].scroll_cooldowns[i].uuid, pu) && now_tick < sl[0u64].scroll_cooldowns[i].ready_tick {
             send_actionbar_tr(pid, "text.yigd.message.scroll_cooldown")
@@ -2347,6 +2853,10 @@ pub fn on_item_action() needs {
         }
     }
 
+    // When `useTime > 0`, let `MarrowItem.use` begin the bow-draw hold and trigger on `EV_FLAG_ITEM_FINISH_USE`.
+    if sc.use_time > 0i32 && !is_finish {
+        return
+    }
     let .Some(gi) = store_find_grave(sl[0u64].store, sm.grave_id) else {
         send_actionbar_tr(pid, "text.yigd.command.view_self.fail")
         marrow.Core.cancel_event()
@@ -2408,6 +2918,7 @@ pub fn on_item_action() needs {
             let _: bool = marrow.WorldWrite.set_player_slot(pid, hs, make_slot_stack(held.key.bits, held.amount - 1i64, cur_mid))
         }
         if sc.use_cooldown > 0i32 {
+            let _: bool = marrow.WorldWrite.player_set_item_cooldown(pid, sl[0u64].hashes.death_scroll, sc.use_cooldown)
             let ready: u64 = now_tick + sc.use_cooldown.to_u64()
             let updated: bool = false
             for i in 0u64..sl[0u64].scroll_cooldowns.len() {
@@ -2446,7 +2957,7 @@ priv fn step_throttle_allow(mut st: LiveState, uuid: Uuid128, now_tick: u64) -> 
 /// Server tick: deferred meta push, render sync, `lastGroundPos`, `onStand`/`onSneak`,
 /// `graveTimeout`, external destruction detection, and Grave Compass maintenance.
 pub fn on_server_tick() needs {
-    marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net
+    marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Assets, marrow.Save, marrow.Net
 } {
     let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
     defer marrow.state_release<StateAnchor>(move lease)
@@ -2455,9 +2966,21 @@ pub fn on_server_tick() needs {
 }
 
 priv fn server_tick_on(mut st: LiveState) needs {
-    marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net
+    marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Assets, marrow.Save, marrow.Net
 } {
     let tick: u64 = marrow.Core.tick()
+
+    let drev: u64 = marrow.Data.data_revision()
+    if drev != 0u64 && drev != st.last_data_rev {
+        st.last_data_rev = drev
+        load_custom_data_live(mut st)
+        st.runtime_props_dirty = true
+    }
+    if st.runtime_props_dirty || st.shape_dirty {
+        apply_server_item_and_shape_props(mut st)
+        sync_loaded_grave_active_states(mut st)
+        st.runtime_props_dirty = false
+    }
 
     if st.meta_needs_push {
         if push_all_meta(st.meta) {
@@ -2546,7 +3069,9 @@ priv fn server_tick_on(mut st: LiveState) needs {
                         let _: bool = remove_grave_block_live(st, gdim, gpos, gcopy.previous_state, false)
                     }
                     if tc.drop_contents_on_timeout {
-                        drop_grave_items_live(st, gcopy, 0u32)
+                        if drop_grave_items_live(st, gcopy, 0u32) {
+                            st.store.graves[gi].xp_claimed = true
+                        }
                     }
                     st.dirty = true
                     save_all_blobs(mut st)
@@ -2953,12 +3478,15 @@ priv fn net_s2c_on(mut st: LiveState) needs { marrow.Core, marrow.Net, marrow.Ui
             },
             .RenderFull { entries } => {
                 st.client_renders = move entries
+                st.client_mimics_dirty = true
             },
             .RenderUpsert { entry } => {
                 client_upsert_render(mut st, move entry)
+                st.client_mimics_dirty = true
             },
             .RenderRemove { dim, pos } => {
                 client_remove_render(mut st, dim, pos)
+                st.client_mimics_dirty = true
             },
         }
     }
@@ -3244,7 +3772,11 @@ priv fn exec_command_on(mut st: LiveState, ev: marrow.CommandEvent) needs {
         },
         .Reload => {
             st.cfg = config_load()
-            load_custom_data_assets(mut st)
+            load_custom_data_live(mut st)
+            apply_server_item_and_shape_props(mut st)
+            sync_loaded_grave_active_states(mut st)
+            st.runtime_props_dirty = false
+            st.client_mimics_dirty = true
             let ps: Vec<u32> = online_players()
             for i in 0u64..ps.len() { send_sync_config(st, ps[i]) }
             send_tr(pid, "text.yigd.command.reload.success")
@@ -3316,6 +3848,14 @@ pub fn on_client_tick() needs { marrow.Core, marrow.WorldRead, marrow.Ui, marrow
         }
     }
     sl[0u64].local_has_death_sight = has_ds
+
+    if sl[0u64].cfg.rendering.adapt_renderer && !sl[0u64].client_renders.is_empty() {
+        sl[0u64].client_mimic_tick += 1u32
+        if sl[0u64].client_mimic_tick >= 20u32 {
+            sl[0u64].client_mimic_tick = 0u32
+            sl[0u64].client_mimics_dirty = true
+        }
+    }
 
     // Lazily intern up to 4 player-head `minecraft:profile` patches per tick.
     let interned: u32 = 0u32
@@ -3394,10 +3934,13 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu, marrow.World
     let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
     defer marrow.state_release<StateAnchor>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    if sl[0u64].client_mimics_dirty {
+        sync_grave_mimics(mut sl[0u64], cam.dim)
+    }
     if sl[0u64].client_renders.is_empty() {
         return
     }
-    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
     let local_uuid: Uuid128 = get_player_uuid(marrow.LOCAL_PLAYER_ID)
     let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
     let empty_sc: RenderScratch = RenderScratch {
@@ -3437,6 +3980,8 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Assets, marrow.WorldRe
         let next_cfg: Config = config_clone(sl[0u64].ui.cfg_draft)
         sl[0u64].cfg = move next_cfg
         sl[0u64].cfg_save_pending = false
+        sl[0u64].runtime_props_dirty = true
+        sl[0u64].client_mimics_dirty = true
         config_save(sl[0u64].cfg)
         marrow.Core.log(.Info, "yigd: saved config")
     }
@@ -3458,5 +4003,259 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Assets, marrow.WorldRe
         sl[0u64].ui.prev = .None
         sl[0u64].ui.seen_open = false
         let _: bool = marrow.Ui.close_local_screen()
+    }
+}
+
+/// Reconciles `Gpu.set_block_materials` overrides so each visible grave's `ground` slab
+/// (`minecraft:block/gravel`) matches the solid occluding full-cube block directly beneath it
+/// when `graveRendering.adaptRenderer` is enabled.
+priv fn sync_grave_mimics(mut st: LiveState, local_dim: i32) needs { marrow.Gpu, marrow.WorldRead } {
+    st.client_mimics_dirty = false
+    let want_adapt: bool = st.cfg.rendering.adapt_renderer && st.cfg.rendering.use_custom_feature_renderer
+    if !want_adapt {
+        if !st.client_mimics.is_empty() {
+            let _: bool = marrow.Gpu.clear_block_mimics()
+            st.client_mimics.clear()
+        }
+        return
+    }
+    let empty_slots: [marrow.BlockMaterialSlot; 0] = []
+    // 1. Remove overrides for graves no longer present.
+    let ri: u64 = 0u64
+    while ri < st.client_mimics.len() {
+        let me: ClientMimicEntry = st.client_mimics[ri]
+        let still_here: bool = false
+        for j in 0u64..st.client_renders.len() {
+            if st.client_renders[j].dim == me.dim && st.client_renders[j].pos == me.pos {
+                still_here = true
+                break
+            }
+        }
+        if !still_here {
+            if me.under_sid != 0u32 {
+                let _: bool = marrow.Gpu.set_block_materials(me.dim, me.pos.x, me.pos.y, me.pos.z, empty_slots, 0u32)
+            }
+            let _ = try st.client_mimics.swap_remove(ri)
+        } else {
+            ri += 1u64
+        }
+    }
+    // 2. Apply/update overrides for graves in `local_dim`.
+    let gravel_sprite: u64 = std.hash.xxh64("minecraft:block/gravel", 0u64)
+    let solid_mask: u32 = marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE
+    for i in 0u64..st.client_renders.len() {
+        let rdim: i32 = st.client_renders[i].dim
+        if rdim != local_dim { continue }
+        let rpos: BlockCoord = st.client_renders[i].pos
+        let usid: u32 = marrow.WorldRead.get_block(rdim, rpos.x, rpos.y - 1i32, rpos.z)
+        let desired: u32 = 0u32
+        if usid != 0u32 && usid != marrow.BLOCK_UNLOADED && !is_grave_state_id(st, usid) {
+            let q: [u32; 1] = [usid]
+            let bf: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+            if marrow.WorldRead.block_facts(q, mut bf) >= 1u32 {
+                if (bf[0u64].flags & solid_mask) == solid_mask {
+                    desired = usid
+                }
+            }
+        }
+        let found_idx: Option<u64> = .None
+        for j in 0u64..st.client_mimics.len() {
+            if st.client_mimics[j].dim == rdim && st.client_mimics[j].pos == rpos {
+                found_idx = .Some(j)
+                break
+            }
+        }
+        let prev_sid: u32 = match found_idx {
+            .Some(j) => st.client_mimics[j].under_sid,
+            .None => 0u32,
+        }
+        if desired == prev_sid { continue }
+        let applied: bool = if desired == 0u32 {
+            marrow.Gpu.set_block_materials(rdim, rpos.x, rpos.y, rpos.z, empty_slots, 0u32)
+        } else {
+            let slot: [marrow.BlockMaterialSlot; 1] = [marrow.BlockMaterialSlot {
+                target_sprite_hash: gravel_sprite
+                material_hash: 0u64
+                material_state_id: desired
+                match_kind: marrow.MAT_MATCH_SPRITE
+                match_arg: 0u8
+                source_face: marrow.MAT_FACE_AUTO
+                pad: 0u8
+            }]
+            marrow.Gpu.set_block_materials(rdim, rpos.x, rpos.y, rpos.z, slot, 0u32)
+        }
+        if applied {
+            match found_idx {
+                .Some(j) => { st.client_mimics[j].under_sid = desired },
+                .None => {
+                    if st.client_mimics.len() < 4096u64 {
+                        st.client_mimics.push(ClientMimicEntry { dim: rdim, pos: rpos, under_sid: desired })
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn scroll_fn_label(f: ScrollClickFn) -> str {
+    match f {
+        .ViewContents => "View Contents",
+        .RestoreContents => "Restore Contents",
+        .TeleportToLocation => "Teleport to Grave",
+    }
+}
+
+/// Adds dynamic binding and status tooltip lines for `yigd:death_scroll`, `yigd:grave_key`,
+/// Grave Compass (`minecraft:compass` with `yigd:grave_location`), and silk-touched `yigd:grave`.
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES { return }
+    if (ctx.flags & marrow.TOOLTIP_FLAG_HIDE_TOOLTIP) != 0u32 { return }
+    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    item_tooltip_on(sl[0u64], ctx)
+}
+
+priv fn item_tooltip_on(st: LiveState, ctx: marrow.TooltipContext) needs { marrow.Ui, marrow.WorldRead } {
+    let h: CachedHashes = st.hashes
+    let col_gray: u32 = 0xAAAA_AAFFu32
+    let col_dark: u32 = 0x7777_77FFu32
+    let col_green: u32 = 0x55FF_55FFu32
+    let col_aqua: u32 = 0x55FF_FFFFu32
+    let col_red: u32 = 0xFF55_55FFu32
+
+    if ctx.item_hash == h.death_scroll {
+        let sc: ScrollConfig = st.cfg.extra.death_scroll
+        if !sc.enabled {
+            let _: bool = marrow.Ui.tooltip_add_line("Disabled in config", col_red, 0u8)
+            return
+        }
+        let sm_opt: Option<ScrollMeta> = match lookup_mcp1_bytes(st, ctx.meta_id) {
+            .Some(raw) => read_scroll_meta(raw.view_of()),
+            .None => .None,
+        }
+        if sm_opt is .Some(sm) {
+            let short: str = uuid_short(sm.grave_id)
+            let _: bool = marrow.Ui.tooltip_add_line("Bound to grave $short", col_green, 0u8)
+            let mode: str = scroll_fn_label(sm.click_override ?? sc.click_function)
+            let _: bool = marrow.Ui.tooltip_add_line("Action: $mode", col_gray, 0u8)
+            if sc.rebindable {
+                let _: bool = marrow.Ui.tooltip_add_line("Sneak + use to rebind", col_dark, 0u8)
+            }
+        } else {
+            let _: bool = marrow.Ui.tooltip_add_line("Unbound (use to bind latest grave)", col_gray, 0u8)
+            let mode: str = scroll_fn_label(sc.click_function)
+            let _: bool = marrow.Ui.tooltip_add_line("Action: $mode", col_dark, 0u8)
+        }
+        return
+    }
+
+    if ctx.item_hash == h.grave_key {
+        let kc: GraveKeyConfig = st.cfg.extra.grave_keys
+        if !kc.enabled {
+            let _: bool = marrow.Ui.tooltip_add_line("Disabled in config", col_red, 0u8)
+            return
+        }
+        let km_opt: Option<KeyMeta> = match lookup_mcp1_bytes(st, ctx.meta_id) {
+            .Some(raw) => read_key_meta(raw.view_of()),
+            .None => .None,
+        }
+        match kc.targeting {
+            .AnyGrave => {
+                let _: bool = marrow.Ui.tooltip_add_line("Opens any grave", col_aqua, 0u8)
+            },
+            .PlayerGrave => {
+                if km_opt is .Some(km) {
+                    if !km.owner_name.is_empty() {
+                        let _: bool = marrow.Ui.tooltip_add_line("Bound to ${km.owner_name}", col_green, 0u8)
+                    } else if !uuid_is_zero(km.owner_uuid) {
+                        let short: str = uuid_short(km.owner_uuid)
+                        let _: bool = marrow.Ui.tooltip_add_line("Bound to player $short", col_green, 0u8)
+                    } else {
+                        let _: bool = marrow.Ui.tooltip_add_line("Unbound key", col_gray, 0u8)
+                    }
+                } else {
+                    let _: bool = marrow.Ui.tooltip_add_line("Unbound key", col_gray, 0u8)
+                }
+            },
+            .SpecificGrave => {
+                if km_opt is .Some(km) {
+                    if !uuid_is_zero(km.grave_id) {
+                        let short: str = uuid_short(km.grave_id)
+                        if !km.owner_name.is_empty() {
+                            let _: bool = marrow.Ui.tooltip_add_line("Bound to ${km.owner_name} ($short)", col_green, 0u8)
+                        } else {
+                            let _: bool = marrow.Ui.tooltip_add_line("Bound to grave $short", col_green, 0u8)
+                        }
+                    } else {
+                        let _: bool = marrow.Ui.tooltip_add_line("Unbound key", col_gray, 0u8)
+                    }
+                } else {
+                    let _: bool = marrow.Ui.tooltip_add_line("Unbound key", col_gray, 0u8)
+                }
+            },
+        }
+        if kc.rebindable {
+            let _: bool = marrow.Ui.tooltip_add_line("Sneak + use to rebind", col_dark, 0u8)
+        }
+        return
+    }
+
+    if ctx.item_hash == h.compass && ctx.meta_id != 0u32 && ctx.meta_id != META_ID_INVALID {
+        if lookup_mcp1_bytes(st, ctx.meta_id) is .Some(raw) {
+            if read_compass_meta(raw.view_of()) is .Some(cm) {
+                let _: bool = marrow.Ui.tooltip_add_line("Grave: ${cm.pos.x}, ${cm.pos.y}, ${cm.pos.z}", col_aqua, 0u8)
+                if cm.closest_mode {
+                    let _: bool = marrow.Ui.tooltip_add_line("Tracks closest unclaimed grave", col_gray, 0u8)
+                } else if !uuid_is_zero(cm.grave_id) {
+                    let short: str = uuid_short(cm.grave_id)
+                    let _: bool = marrow.Ui.tooltip_add_line("Linked grave $short", col_dark, 0u8)
+                }
+            }
+        }
+        return
+    }
+
+    if ctx.item_hash == h.grave && ctx.meta_id != 0u32 && ctx.meta_id != META_ID_INVALID {
+        if lookup_mcp1_bytes(st, ctx.meta_id) is .Some(raw) {
+            let gm: GraveItemMeta = read_grave_item_meta(raw.view_of())
+            if !gm.skull_name.is_empty() {
+                let _: bool = marrow.Ui.tooltip_add_line("Skull: ${gm.skull_name}", col_gray, 0u8)
+            }
+            if !uuid_is_zero(gm.grave_id) {
+                let short: str = uuid_short(gm.grave_id)
+                let _: bool = marrow.Ui.tooltip_add_line("Linked grave $short", col_dark, 0u8)
+            }
+        }
+    }
+}
+
+/// Handles `HOOK_SCREEN_LIFECYCLE`: opens the native `ConfigScreen` on `SCREEN_EVENT_OPEN_CONFIG`
+/// (for Mod Menu and `Ui.open_mod_config("yigd")`).
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui } {
+    let .Some(ev) = marrow.Ui.screen_event() else { return }
+    if ev.kind != marrow.SCREEN_EVENT_OPEN_CONFIG { return }
+    let target: str = marrow.Core.command_text()
+    let self_hash: u64 = std.hash.xxh64(RES_NS, 0u64)
+    let is_self: bool = (target.is_empty() && ev.target_mod_hash == 0u64)
+        || target == RES_NS
+        || ev.target_mod_hash == self_hash
+    if !is_self { return }
+    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].ui.cfg_draft = config_clone(sl[0u64].cfg)
+    sl[0u64].ui.prev = .None
+    sl[0u64].ui.active = .Config
+    sl[0u64].ui.seen_open = false
+    sl[0u64].ui.open_ack_ticks = OPEN_ACK_TTL
+    let flags: u32 = if (ev.flags & marrow.SCREEN_EV_IN_WORLD) == 0u32 {
+        marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG
+    } else {
+        marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE
+    }
+    if !marrow.Ui.open_local_screen_ex(SCREEN_CONFIG, flags) {
+        let _: bool = marrow.Ui.open_local_screen(SCREEN_CONFIG)
     }
 }

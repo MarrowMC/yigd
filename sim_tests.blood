@@ -17,8 +17,8 @@ priv fn setup_world(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
     let _: bool = marrow.sim_set_dimension_name(sim, 1i32, "minecraft:the_end")
     let full: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
     let empty: [f32; 0] = []
-    marrow.sim_register_block_state(sim, ST_STONE, "minecraft:stone", true, marrow.BLOCK_KNOWN, 1.5f32, full)
-    marrow.sim_register_block_state(sim, ST_COBBLE, "minecraft:cobblestone", true, marrow.BLOCK_KNOWN, 2.0f32, full)
+    marrow.sim_register_block_state(sim, ST_STONE, "minecraft:stone", true, marrow.BLOCK_KNOWN | marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE, 1.5f32, full)
+    marrow.sim_register_block_state(sim, ST_COBBLE, "minecraft:cobblestone", true, marrow.BLOCK_KNOWN | marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE, 2.0f32, full)
     marrow.sim_register_block_state(sim, ST_BEDROCK, "minecraft:bedrock", true, marrow.BLOCK_KNOWN, -1.0f32, full)
     marrow.sim_register_block_state(sim, ST_CHEST, "minecraft:chest", true, marrow.BLOCK_KNOWN | marrow.BLOCK_ENTITY, 2.5f32, full)
     marrow.sim_register_block_state(sim, ST_LAVA, "minecraft:lava", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_LAVA | marrow.BLOCK_REPLACEABLE, 100.0f32, empty)
@@ -28,11 +28,14 @@ priv fn setup_world(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
     let facings: [Facing; 4] = [.North, .South, .West, .East]
     let id: u32 = ST_GRAVE_BASE
     for fi in 0u64..4u64 {
-        for wi in 0u64..2u64 {
-            let wl: bool = wi == 1u64
-            let nm: str = grave_state_name(facings[fi], wl)
-            marrow.sim_register_block_state(sim, id, nm, fi == 0u64 && !wl, marrow.BLOCK_KNOWN, 0.8f32, full)
-            id += 1u32
+        for ai_i in 0u64..2u64 {
+            let ac: bool = ai_i == 1u64
+            for wi in 0u64..2u64 {
+                let wl: bool = wi == 1u64
+                let nm: str = grave_state_name(facings[fi], wl, ac)
+                marrow.sim_register_block_state(sim, id, nm, fi == 0u64 && !wl && !ac, marrow.BLOCK_KNOWN, 0.8f32, full)
+                id += 1u32
+            }
         }
     }
     marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
@@ -182,7 +185,8 @@ test "SimHost: death -> soulbound/vanishing/shulker/XP -> respawn -> reload -> c
             assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, s))
         }
         let placed_sid: u32 = marrow.WorldRead.get_block(0i32, 4i32, 64i32, 4i32)
-        assert placed_sid >= ST_GRAVE_BASE && placed_sid < ST_GRAVE_BASE + 8u32
+        assert placed_sid >= ST_GRAVE_BASE && placed_sid < ST_GRAVE_BASE + 16u32
+        assert ((placed_sid - ST_GRAVE_BASE) & 2u32) == 2u32
 
         // Unclaimed grave cannot be broken when onBreak == false!
         marrow.sim_set_event_cancelled(sim, false)
@@ -434,6 +438,386 @@ test "config_clone via StateAnchor and render_active_gui save" {
             let rt: Config = config_load()
             assert rt.grave.retrieve_methods.on_sneak
             assert rt.extra.grave_keys.enabled
+        }
+        on_shutdown()
+    }
+}
+
+test "SimHost death_event_text, world_border clamp, STATE_ACTIVE, and spawn_xp_orb" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        let _u1: Uuid128 = add_player(sim, 1u32, "Alice", 12.5f64, 64.0f64, 12.5f64, 0u8)
+        marrow.WorldWrite.set_block(0i32, 4i32, 63i32, 4i32, ST_STONE)
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 4i32, ST_BEDROCK) // forces Manhattan search inside border
+        let wb: marrow.WorldBorderInfo = marrow.world_border_default()
+        wb.center_x = 0.0f64; wb.center_z = 0.0f64; wb.size = 10.0f64
+        wb.min_x = -5.0f64; wb.max_x = 5.0f64; wb.min_z = -5.0f64; wb.max_z = 5.0f64
+        marrow.sim_set_world_border(sim, 0i32, wb)
+
+        // Exact localized death message + msgId.
+        marrow.sim_set_death_event_text(sim, "Alice was slain by Zombie using [Excalibur]", "{}", "mob")
+        let dia: u64 = content.id_hash_full("minecraft:diamond")
+        let _: bool = marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(dia, 3i64, 0u32))
+        sim_set_xp(sim, 1u32, 20i32, 0.0f32, 550i32)
+        {
+            let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { assert false; return }
+            defer marrow.state_release<StateAnchor>(move lease)
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            sl[0u64].cfg.exp.drop_percentage = 100i32
+            sl[0u64].cfg.grave.persistent_graves.enabled = true
+        }
+        let ev1: marrow.PlayerDeathEvent = marrow.sim_player_death(sim, 1u32, marrow.damage_type_hash("minecraft:mob_attack"), ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, false)
+        on_player_death(ev1)
+        marrow.sim_clear_death_event_text(sim)
+
+        let gpos: BlockCoord = BlockCoord { x: 0i32, y: 0i32, z: 0i32 }
+        {
+            let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { assert false; return }
+            defer marrow.state_release<StateAnchor>(move lease)
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].store.graves.len() == 1u64
+            assert sl[0u64].store.graves[0u64].death_message == "Alice was slain by Zombie using [Excalibur]"
+            assert sl[0u64].store.graves[0u64].exp.stored_xp == 550i32
+            gpos = sl[0u64].store.graves[0u64].pos
+            assert gpos.x >= -5i32 && gpos.x <= 4i32
+            assert gpos.z >= -5i32 && gpos.z <= 4i32
+        }
+        // Unclaimed grave has `active=true` (bit 1 of offset in ST_GRAVE_BASE..+16).
+        let sid_before: u32 = marrow.WorldRead.get_block(0i32, gpos.x, gpos.y, gpos.z)
+        assert sid_before >= ST_GRAVE_BASE && ((sid_before - ST_GRAVE_BASE) & 2u32) == 2u32
+
+        // Respawn & claim persistent grave -> `active=false` and exact 550 XP (level 20) restored!
+        let _ = on_player_respawn(marrow.sim_player_respawn(sim, 1u32, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.0f64, z: 2.5f64 }, false, false))
+        let iec: marrow.EventContext = marrow.event_context_empty()
+        iec.player_id = 1u32; iec.x = gpos.x; iec.y = gpos.y; iec.z = gpos.z
+        iec.block_state_id = sid_before; iec.block_hash = content.id_hash_full(ID_GRAVE)
+        marrow.sim_set_event_context(sim, iec)
+        on_block_interact()
+        let sid_after: u32 = marrow.WorldRead.get_block(0i32, gpos.x, gpos.y, gpos.z)
+        assert sid_after >= ST_GRAVE_BASE && ((sid_after - ST_GRAVE_BASE) & 2u32) == 0u32
+        let (rlvl, _, rtot) = marrow.WorldRead.player_xp(1u32)
+        assert rlvl == 20i32 && rtot == 550i32
+
+        // `store_xp = false` spawns XP orbs instead of storing XP in grave.
+        {
+            let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { assert false; return }
+            defer marrow.state_release<StateAnchor>(move lease)
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            sl[0u64].cfg.grave.store_xp = false
+            sl[0u64].cfg.grave.ignored_death_types.push("ignored_test")
+        }
+        let ev2: marrow.PlayerDeathEvent = marrow.sim_player_death(sim, 1u32, marrow.damage_type_hash("minecraft:fall"), ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, false)
+        on_player_death(ev2)
+        let orbs: Vec<marrow.SimSpawnedXpOrb> = marrow.sim_spawned_xp_orbs(sim)
+        assert orbs.len() == 1u64
+        assert orbs[0u64].amount == 550i32
+
+        // Ignored custom `msgId` skips grave placement and drops items + XP orbs.
+        let _ = on_player_respawn(marrow.sim_player_respawn(sim, 1u32, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.0f64, z: 1.5f64 }, false, false))
+        let _: bool = marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(dia, 2i64, 0u32))
+        sim_set_xp(sim, 1u32, 5i32, 0.0f32, 55i32)
+        marrow.sim_set_death_event_text(sim, "Alice vanished", "{}", "ignored_test")
+        on_player_death(marrow.sim_player_death(sim, 1u32, 0u64, ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, false))
+        marrow.sim_clear_death_event_text(sim)
+        assert sim_dropped_len(sim) >= 1u64
+        assert marrow.sim_spawned_xp_orbs(sim).len() == 2u64
+        on_shutdown()
+    }
+}
+
+test "SimHost PREVENT_ARMOR_CHANGE, PREVENT_EQUIPMENT_DROP, randomSpawn, and extraItemDrops SNBT" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        let _u1: Uuid128 = add_player(sim, 1u32, "Bob", 2.5f64, 64.0f64, 2.5f64, 0u8)
+        marrow.WorldWrite.set_block(0i32, 2i32, 63i32, 2i32, ST_STONE)
+        let helm: u64 = content.id_hash_full("minecraft:iron_helmet")
+        let stick: u64 = content.id_hash_full("minecraft:stick")
+        let _: bool = marrow.WorldWrite.set_player_slot(1u32, SLOT_HELMET, make_slot_stack(helm, 1i64, 0u32))
+        let _: bool = marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(stick, 1i64, 0u32))
+
+        // Custom binding & vanishing via `ItemDetails.flags` (no vanilla enchantment ID needed).
+        let d_bind: marrow.ItemDetails = marrow.item_details_empty()
+        d_bind.max_stack = 1u32
+        d_bind.flags = marrow.ITEM_FLAG_PREVENT_ARMOR_CHANGE
+        marrow.sim_set_player_item_details(sim, 1u32, SLOT_HELMET, marrow.SimItemDetails {
+            details: d_bind, enchantments: Vec.new<marrow.ItemEnchantment>(),
+            display_name: "", custom_name: "", book_title: "", book_author: "",
+            lore: Vec.new<str>(), pages: Vec.new<str>(), custom_data: "",
+        })
+        let d_van: marrow.ItemDetails = marrow.item_details_empty()
+        d_van.max_stack = 64u32
+        d_van.flags = marrow.ITEM_FLAG_PREVENT_EQUIPMENT_DROP
+        marrow.sim_set_player_item_details(sim, 1u32, 0u16, marrow.SimItemDetails {
+            details: d_van, enchantments: Vec.new<marrow.ItemEnchantment>(),
+            display_name: "", custom_name: "", book_title: "", book_author: "",
+            lore: Vec.new<str>(), pages: Vec.new<str>(), custom_data: "",
+        })
+
+        {
+            let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { assert false; return }
+            defer marrow.state_release<StateAnchor>(move lease)
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            sl[0u64].cfg.grave.random_spawn.percent_spawn_chance = 100i32
+            sl[0u64].cfg.respawn.extra_item_drops.push(ExtraItemDrop {
+                item_id: "minecraft:bread", count: 2i32, item_nbt: "{yigd_gift:1b}",
+            })
+        }
+
+        on_player_death(marrow.sim_player_death(sim, 1u32, marrow.damage_type_hash("minecraft:fall"), ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, false))
+        on_player_respawn(marrow.sim_player_respawn(sim, 1u32, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.0f64, z: 1.5f64 }, false, false))
+
+        // Bread respawn gift received with SNBT-interned non-zero meta_id.
+        let bread_h: u64 = content.id_hash_full("minecraft:bread")
+        let s0: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert s0.key.bits == bread_h && s0.amount == 2i64 && stack_meta_id(s0) != 0u32
+
+        // Claim grave: binding helmet pulled out of armor slot into main inv; vanishing stick gone; zombie spawned!
+        let gsid: u32 = marrow.WorldRead.get_block(0i32, 2i32, 64i32, 2i32)
+        let iec: marrow.EventContext = marrow.event_context_empty()
+        iec.player_id = 1u32; iec.x = 2i32; iec.y = 64i32; iec.z = 2i32
+        iec.block_state_id = gsid; iec.block_hash = content.id_hash_full(ID_GRAVE)
+        marrow.sim_set_event_context(sim, iec)
+        on_block_interact()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, SLOT_HELMET))
+        let has_helm: bool = false
+        let has_stick: bool = false
+        for s in 0u16..36u16 {
+            let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, s)
+            if sh.key.bits == helm { has_helm = true }
+            if sh.key.bits == stick { has_stick = true }
+        }
+        assert has_helm && !has_stick
+        let spawned_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+            st.world_ops.spawned_nbt.len() == 1u64
+                && st.world_ops.spawned_nbt[0u64].type_hash == content.id_hash_full("minecraft:zombie")
+                && st.world_ops.spawned_nbt[0u64].snbt.contains("Bob")
+        })
+        assert spawned_ok
+        on_shutdown()
+    }
+}
+
+test "SimHost item runtime props, onCraftedBy, scroll useTime + cooldown, and tooltips" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        let _u1: Uuid128 = add_player(sim, 1u32, "Cara", 3.5f64, 64.0f64, 3.5f64, 0u8)
+        marrow.WorldWrite.set_block(0i32, 3i32, 63i32, 3i32, ST_STONE)
+        let scroll_h: u64 = content.id_hash_full(ID_DEATH_SCROLL)
+        let key_h: u64 = content.id_hash_full(ID_GRAVE_KEY)
+        {
+            let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { assert false; return }
+            defer marrow.state_release<StateAnchor>(move lease)
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            sl[0u64].cfg.extra.death_scroll.enabled = true
+            sl[0u64].cfg.extra.death_scroll.use_time = 20i32
+            sl[0u64].cfg.extra.death_scroll.use_cooldown = 40i32
+            sl[0u64].cfg.extra.grave_keys.enabled = true
+            sl[0u64].runtime_props_dirty = true
+        }
+        on_server_tick()
+        let props_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+            let sp: bool = match st.world_ops.item_runtime_props.lookup(scroll_h) {
+                .Some(p) => p.use_duration_ticks == 20i32 && p.enabled,
+                .None => false,
+            }
+            let kp: bool = match st.world_ops.item_runtime_props.lookup(key_h) {
+                .Some(p) => p.enabled,
+                .None => false,
+            }
+            sp && kp
+        })
+        assert props_ok
+
+        // Create an unclaimed grave.
+        let _: bool = marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(content.id_hash_full("minecraft:emerald"), 1i64, 0u32))
+        on_player_death(marrow.sim_player_death(sim, 1u32, marrow.damage_type_hash("minecraft:fall"), ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, false))
+        on_player_respawn(marrow.sim_player_respawn(sim, 1u32, 0i32, marrow.Vec3d { x: 3.5f64, y: 64.0f64, z: 2.5f64 }, false, false))
+
+        // Craft a Death Scroll -> auto-bound via `item_crafted_set_meta`.
+        marrow.sim_set_crafting_active(sim, true)
+        let cec: marrow.EventContext = marrow.event_context_empty()
+        cec.player_id = 1u32; cec.item_hash = scroll_h; cec.flags = marrow.EV_FLAG_ITEM_CRAFTED
+        marrow.sim_set_event_context(sim, cec)
+        on_item_action()
+        let .Some(crafted_mid) = marrow.sim_last_crafted_meta(sim) else { assert false; return }
+        assert crafted_mid != 0u32
+        marrow.sim_set_crafting_active(sim, false)
+
+        // Put bound scroll in hotbar 0: initial press does NOT trigger cooldown (use_time=20); FINISH_USE does!
+        let _: bool = marrow.WorldWrite.set_player_slot(1u32, 0u16, make_slot_stack(scroll_h, 1i64, crafted_mid))
+        let uec: marrow.EventContext = marrow.event_context_empty()
+        uec.player_id = 1u32; uec.item_hash = scroll_h
+        marrow.sim_set_event_context(sim, uec)
+        on_item_action()
+        assert marrow.WorldRead.player_item_cooldown(1u32, scroll_h) == 0.0f32
+
+        let fec: marrow.EventContext = marrow.event_context_empty()
+        fec.player_id = 1u32; fec.item_hash = scroll_h; fec.flags = marrow.EV_FLAG_ITEM_FINISH_USE
+        marrow.sim_set_event_context(sim, fec)
+        on_item_action()
+        assert marrow.WorldRead.player_item_cooldown(1u32, scroll_h) > 0.0f32
+
+        // Tooltip hook emits binding lines for bound Death Scroll.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(marrow.TooltipContext {
+                item_hash: scroll_h, meta_id: crafted_mid, count: 1u32, flags: 0u32,
+                container_id: -1i32, slot_index: -1i32,
+                slot_x: 0i32, slot_y: 0i32, slot_w: 0i32, slot_h: 0i32,
+                mouse_x: 0i32, mouse_y: 0i32,
+                kind: marrow.TOOLTIP_KIND_LINES, pad0: 0u8, pad1: 0u16,
+            }))
+        })
+        on_item_tooltip()
+        let tip_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+            st.tooltip.lines.len() >= 2u64 && st.tooltip.lines[0u64].text.starts_with("Bound to grave ")
+        })
+        assert tip_ok
+        on_shutdown()
+    }
+}
+
+test "SimHost accessories.api.v1 IPC, datapack reload shape override, adaptRenderer mimic, and OPEN_CONFIG" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_world(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        let _u1: Uuid128 = add_player(sim, 1u32, "Dana", 5.5f64, 64.0f64, 5.5f64, 0u8)
+        marrow.WorldWrite.set_block(0i32, 5i32, 63i32, 5i32, ST_STONE)
+
+        // 1. Register mock `accessories.api.v1` returning 2 rings on extract, and 1 overflow on restore.
+        let svc_h: u64 = marrow.service_hash(ACCESSORIES_SERVICE_ID)
+        let gold: u64 = content.id_hash_full("minecraft:gold_ingot")
+        let ring_slot: u64 = std.hash.xxh64("ring", 0u64)
+        let e0: CompatSlotEntry = CompatSlotEntry {
+            mod_hash: accessories_mod_hash(), slot_hash: ring_slot, index: 0u32, cosmetic: false, visible: true,
+            item: GraveItem {
+                stack: StoredStack { item_hash: gold, meta_id: 0u32, count: 1u32, max_stack: 64u16, flags: 0u16, damage: 0u32, max_damage: 0u32, soulbound_level: 0u8, pad: 0u8 },
+                drop_rule: .PutInGrave,
+            },
+        }
+        let e1: CompatSlotEntry = CompatSlotEntry {
+            mod_hash: accessories_mod_hash(), slot_hash: ring_slot, index: 1u32, cosmetic: false, visible: true,
+            item: GraveItem {
+                stack: StoredStack { item_hash: gold, meta_id: 0u32, count: 2u32, max_stack: 64u16, flags: 0u16, damage: 0u32, max_damage: 0u32, soulbound_level: 0u8, pad: 0u8 },
+                drop_rule: .PutInGrave,
+            },
+        }
+        let ext_arr: [CompatSlotEntry; 2] = [e0, e1]
+        let ov_arr: [CompatSlotEntry; 1] = [e1]
+        let ext_resp: Vec<u8> = acc_encode_entries_response(ext_arr)
+        let rst_resp: Vec<u8> = acc_encode_entries_response(ov_arr)
+        marrow.sim_register_service_reply(sim, svc_h, ACC_OP_EXTRACT_DEATH_DROPS, ext_resp.view_of())
+        marrow.sim_register_service_reply(sim, svc_h, ACC_OP_RESTORE_SLOTS, rst_resp.view_of())
+
+        on_player_death(marrow.sim_player_death(sim, 1u32, marrow.damage_type_hash("minecraft:fall"), ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, false))
+        {
+            let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { assert false; return }
+            defer marrow.state_release<StateAnchor>(move lease)
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].store.graves.len() == 1u64
+            assert sl[0u64].store.graves[0u64].inventory.compat.len() == 2u64
+            // Seed client render entry & enable adapt_renderer to test `Gpu.set_block_materials`.
+            sl[0u64].cfg.rendering.adapt_renderer = true
+            let re: GraveRenderEntry = render_entry_from_grave(sl[0u64].store.graves[0u64])
+            sl[0u64].client_renders.push(move re)
+            sl[0u64].client_mimics_dirty = true
+        }
+        on_world_render_instanced()
+        let mimic_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+            let k: marrow.BlockMimicKey = marrow.BlockMimicKey { dim: 0i32, x: 5i32, y: 64i32, z: 5i32 }
+            match st.block_materials.lookup(k) {
+                .Some(bm) => bm.slots.len() == 1u64 && bm.slots[0u64].material_state_id == ST_STONE,
+                .None => false,
+            }
+        })
+        assert mimic_ok
+
+        // Claim -> e0 restored to accessories, e1 (count 2) folded into main inventory!
+        on_player_respawn(marrow.sim_player_respawn(sim, 1u32, 0i32, marrow.Vec3d { x: 5.5f64, y: 64.0f64, z: 4.5f64 }, false, false))
+        let gsid: u32 = marrow.WorldRead.get_block(0i32, 5i32, 64i32, 5i32)
+        let iec: marrow.EventContext = marrow.event_context_empty()
+        iec.player_id = 1u32; iec.x = 5i32; iec.y = 64i32; iec.z = 5i32
+        iec.block_state_id = gsid; iec.block_hash = content.id_hash_full(ID_GRAVE)
+        marrow.sim_set_event_context(sim, iec)
+        on_block_interact()
+        let s0: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert s0.key.bits == gold && s0.amount == 2i64
+
+        // Clearing client_renders clears the mimic override.
+        {
+            let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { assert false; return }
+            defer marrow.state_release<StateAnchor>(move lease)
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            sl[0u64].client_renders.clear()
+            sl[0u64].client_mimics_dirty = true
+        }
+        on_world_render_instanced()
+        let mimic_cleared: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+            let k: marrow.BlockMimicKey = marrow.BlockMimicKey { dim: 0i32, x: 5i32, y: 64i32, z: 5i32 }
+            st.block_materials.lookup(k).is_none()
+        })
+        assert mimic_cleared
+
+        // 2. Stacked datapack `grave_shape.json` + `/reload` revision bump -> `block_set_shape_override`.
+        let shape_bytes: [u8] = r#"{"elements":[{"from":[2,0,2],"to":[14,10,14]}]}"#
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "yigd:custom/grave_shape.json", shape_bytes)
+        marrow.sim_set_data_revision(sim, 7u64)
+        on_server_tick()
+        let gh: u64 = content.id_hash_full(ID_GRAVE)
+        let shape_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+            match st.world_ops.block_shapes.lookup(gh) {
+                .Some(bs) => bs.len() == 1u64,
+                .None => false,
+            }
+        })
+        assert shape_ok
+
+        // 3. `SCREEN_EVENT_OPEN_CONFIG` ignores other mod, opens `ConfigScreen` for `yigd`.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            st.current_command_text = "other_mod"
+        })
+        marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG, screen_kind: marrow.SCREEN_KIND_TITLE,
+            flags: 0u32, width: 640u16, height: 360u16,
+            class_hash: 0u64, parent_class_hash: 0u64,
+            target_mod_hash: std.hash.xxh64("other_mod", 0u64),
+        }))
+        on_screen_lifecycle()
+        {
+            let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { assert false; return }
+            defer marrow.state_release<StateAnchor>(move lease)
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].ui.active == .None
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            st.current_command_text = "yigd"
+        })
+        marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG, screen_kind: marrow.SCREEN_KIND_TITLE,
+            flags: 0u32, width: 640u16, height: 360u16,
+            class_hash: 0u64, parent_class_hash: 0u64,
+            target_mod_hash: std.hash.xxh64("yigd", 0u64),
+        }))
+        on_screen_lifecycle()
+        {
+            let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { assert false; return }
+            defer marrow.state_release<StateAnchor>(move lease)
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].ui.active == .Config
         }
         on_shutdown()
     }

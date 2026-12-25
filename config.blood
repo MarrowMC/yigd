@@ -26,7 +26,7 @@ pub struct ExtraItemDrop {
     pub item_id: str
     /// Stack count (`1..=99`).
     pub count: i32
-    /// Optional raw SNBT string (stored for config parity; full `TagParser` tracked in `GAP-YIGD-07`).
+    /// Optional raw SNBT string interned via `WorldWrite.component_intern_snbt`.
     pub item_nbt: str
 }
 
@@ -140,7 +140,7 @@ pub struct PersistentGravesConfig {
     pub use_am_pm: bool
 }
 
-/// `graveConfig.randomSpawn` section (spawning arbitrary vanilla NBT entities requires `GAP-YIGD-07`).
+/// `graveConfig.randomSpawn` section (spawned via `WorldWrite.spawn_entity_nbt`).
 pub struct RandomSpawnConfig {
     /// Percentage chance (`0..=100`) to spawn an entity on claim.
     pub percent_spawn_chance: i32
@@ -179,7 +179,7 @@ pub struct GraveConfig {
     pub enabled: bool
     /// Store `PUT_IN_GRAVE` items inside the grave (else drop on ground).
     pub store_items: bool
-    /// Store XP inside the grave (else drop as XP orbs; see `GAP-YIGD-03`).
+    /// Store XP inside the grave (else spawn XP orbs via `WorldWrite.spawn_xp_orb`).
     pub store_xp: bool
     /// Send the player their grave coordinates on respawn.
     pub inform_grave_location: bool
@@ -201,7 +201,7 @@ pub struct GraveConfig {
     pub drop_grave_block: bool
     /// Generate a grave even when it holds no items and no XP.
     pub generate_empty_graves: bool
-    /// Bypass dedicated-server spawn protection for graves (see `GAP-YIGD-10`).
+    /// Bypass dedicated-server spawn protection for graves (`BLK_BYPASS_SPAWN_PROTECTION`).
     pub override_spawn_protection: bool
     /// Default slot layout priority when claiming own grave.
     pub claim_priority: ClaimPriority
@@ -215,7 +215,7 @@ pub struct GraveConfig {
     pub generate_grave_in_void: bool
     /// Per-dimension minimum grave Y coordinate (with `"misc"` fallback).
     pub minimum_grave_y_level: Vec<DimIntEntry>
-    /// Clamp grave placement inside the dimension world border (see `GAP-YIGD-06`).
+    /// Clamp grave placement inside the dimension world border (`WorldRead.world_border`).
     pub generate_only_within_border: bool
     /// Damage type IDs or `msgId`s that skip grave generation.
     pub ignored_death_types: Vec<str>
@@ -335,7 +335,7 @@ pub struct GraveRenderingConfig {
     pub use_skull_renderer: bool
     /// Render the owner's name / custom epitaph text on the gravestone front face.
     pub use_text_renderer: bool
-    /// Adapt the grave's ground slab to the block beneath it (see `GAP-YIGD-09`).
+    /// Adapt the grave's ground slab to the block beneath it (`Gpu.set_block_materials`).
     pub adapt_renderer: bool
     /// Render a glowing through-wall outline around nearby unclaimed graves.
     pub use_glowing_effect: bool
@@ -384,9 +384,9 @@ pub struct ScrollConfig {
     pub click_function: ScrollClickFn
     /// Consume 1 scroll on successful use.
     pub consume_on_use: bool
-    /// Charge time in ticks (runtime dynamic hold animation tracked in `GAP-YIGD-08`).
+    /// Charge time in ticks (`WorldWrite.item_set_runtime_props`, bow-draw animation).
     pub use_time: i32
-    /// Cooldown in ticks between uses (server-enforced; vanilla HUD sweep tracked in `GAP-YIGD-08`).
+    /// Cooldown in ticks between uses (server-enforced plus vanilla `ItemCooldowns` HUD sweep).
     pub use_cooldown: i32
 }
 
@@ -1602,4 +1602,85 @@ pub fn parse_grave_areas_json(text: str) -> Option<GraveOverrideAreas> {
         })
     }
     .Some(GraveOverrideAreas { default_drop_rule: def_rule, areas: move areas })
+}
+
+@derive(std.Json)
+priv struct RawShapeElement {
+    priv from: Vec<f64> = []
+    priv to: Vec<f64> = []
+}
+
+@derive(std.Json)
+priv struct RawGraveShape {
+    priv elements: Vec<RawShapeElement> = []
+}
+
+/// Parses `data/yigd/custom/grave_shape.json` (16-pixel coordinates) into north-oriented
+/// `marrow.BlockShapeBox` entries in block units (`[-1.0, 2.0]`, capped at `BLOCK_SHAPE_MAX_BOXES`).
+/// Returns `.None` on malformed, empty, or out-of-bounds JSON.
+pub fn parse_grave_shape_json(text: str) -> Option<Vec<marrow.BlockShapeBox>> {
+    if text.len() > 262_144u64 {
+        return .None
+    }
+    let .Ok(raw) = (try std.json.decode<RawGraveShape>(text)) else {
+        return .None
+    }
+    if raw.elements.is_empty() || raw.elements.len() > marrow.BLOCK_SHAPE_MAX_BOXES {
+        return .None
+    }
+    let out: Vec<marrow.BlockShapeBox> = Vec.with_capacity<marrow.BlockShapeBox>(raw.elements.len())
+    for i in 0u64..raw.elements.len() {
+        if raw.elements[i].from.len() != 3u64 || raw.elements[i].to.len() != 3u64 {
+            return .None
+        }
+        let fx0: f64 = raw.elements[i].from[0u64] / 16.0f64
+        let fy0: f64 = raw.elements[i].from[1u64] / 16.0f64
+        let fz0: f64 = raw.elements[i].from[2u64] / 16.0f64
+        let fx1: f64 = raw.elements[i].to[0u64] / 16.0f64
+        let fy1: f64 = raw.elements[i].to[1u64] / 16.0f64
+        let fz1: f64 = raw.elements[i].to[2u64] / 16.0f64
+        if !std.f64.is_finite(fx0) || !std.f64.is_finite(fy0) || !std.f64.is_finite(fz0)
+            || !std.f64.is_finite(fx1) || !std.f64.is_finite(fy1) || !std.f64.is_finite(fz1)
+        {
+            return .None
+        }
+        let b: marrow.BlockShapeBox = marrow.BlockShapeBox {
+            min_x: (if fx0 <= fx1 { fx0 } else { fx1 }).to_f32()
+            min_y: (if fy0 <= fy1 { fy0 } else { fy1 }).to_f32()
+            min_z: (if fz0 <= fz1 { fz0 } else { fz1 }).to_f32()
+            max_x: (if fx0 >= fx1 { fx0 } else { fx1 }).to_f32()
+            max_y: (if fy0 >= fy1 { fy0 } else { fy1 }).to_f32()
+            max_z: (if fz0 >= fz1 { fz0 } else { fz1 }).to_f32()
+        }
+        if !marrow.block_shape_box_valid(b) {
+            return .None
+        }
+        out.push(b)
+    }
+    .Some(move out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn shape_box_eq_px(b: marrow.BlockShapeBox, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) -> bool {
+    let eps: f32 = 0.0001f32
+    let d0: f32 = b.min_x - x0 / 16.0f32
+    let d1: f32 = b.min_y - y0 / 16.0f32
+    let d2: f32 = b.min_z - z0 / 16.0f32
+    let d3: f32 = b.max_x - x1 / 16.0f32
+    let d4: f32 = b.max_y - y1 / 16.0f32
+    let d5: f32 = b.max_z - z1 / 16.0f32
+    d0 > -eps && d0 < eps && d1 > -eps && d1 < eps && d2 > -eps && d2 < eps
+        && d3 > -eps && d3 < eps && d4 > -eps && d4 < eps && d5 > -eps && d5 < eps
+}
+
+/// Returns `true` when `boxes` matches the bundled 4-box default `yigd:grave` shape.
+@budget(max_heap_allocs: 0)
+pub fn grave_shape_is_default(boxes: [marrow.BlockShapeBox]) -> bool {
+    if boxes.len() != 4u64 {
+        return false
+    }
+    shape_box_eq_px(boxes[0u64], 0.0f32, 0.0f32, 0.0f32, 16.0f32, 1.0f32, 16.0f32)
+        && shape_box_eq_px(boxes[1u64], 2.0f32, 1.0f32, 10.0f32, 14.0f32, 3.0f32, 15.0f32)
+        && shape_box_eq_px(boxes[2u64], 3.0f32, 3.0f32, 11.0f32, 13.0f32, 15.0f32, 14.0f32)
+        && shape_box_eq_px(boxes[3u64], 4.0f32, 15.0f32, 11.0f32, 12.0f32, 16.0f32, 14.0f32)
 }

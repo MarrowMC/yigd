@@ -150,6 +150,40 @@ pub struct BorderBounds {
     pub max_z: i32
 }
 
+/// Converts a `marrow.WorldBorderInfo` into inclusive block coordinates strictly inside the border.
+@budget(max_heap_allocs: 0)
+pub fn border_bounds_from_info(wb: marrow.WorldBorderInfo) -> BorderBounds {
+    let lim_lo: i32 = -29_999_984i32
+    let lim_hi: i32 = 29_999_983i32
+    let x0: i32 = ceil_i32(wb.min_x)
+    let x1: i32 = floor_i32(wb.max_x) - 1i32
+    let z0: i32 = ceil_i32(wb.min_z)
+    let z1: i32 = floor_i32(wb.max_z) - 1i32
+    if x0 > x1 {
+        let cx: i32 = floor_i32(wb.center_x)
+        x0 = cx
+        x1 = cx
+    }
+    if z0 > z1 {
+        let cz: i32 = floor_i32(wb.center_z)
+        z0 = cz
+        z1 = cz
+    }
+    if x0 < lim_lo { x0 = lim_lo }
+    if x1 > lim_hi { x1 = lim_hi }
+    if x0 > x1 { x0 = x1 }
+    if z0 < lim_lo { z0 = lim_lo }
+    if z1 > lim_hi { z1 = lim_hi }
+    if z0 > z1 { z0 = z1 }
+    BorderBounds { min_x: x0, max_x: x1, min_z: z0, max_z: z1 }
+}
+
+/// Returns `true` when `pos`'s X and Z lie within `b` (inclusive).
+@budget(max_heap_allocs: 0)
+pub fn border_contains(b: BorderBounds, pos: BlockCoord) -> bool {
+    pos.x >= b.min_x && pos.x <= b.max_x && pos.z >= b.min_z && pos.z <= b.max_z
+}
+
 /// Per-block facts passed into the pure placement predicate.
 @derive(Copy, Eq)
 pub struct CellProbe {
@@ -922,6 +956,7 @@ pub fn allow_grave_generation(
     raw_y: i32,
     world_min_y: i32,
     damage_type_hash: u64,
+    damage_msg_id: str,
     is_grave_empty: bool,
 ) -> bool {
     if !cfg.grave.enabled {
@@ -945,14 +980,22 @@ pub fn allow_grave_generation(
     if !cfg.grave.generate_grave_in_void && raw_y < world_min_y {
         return false
     }
-    if damage_type_hash != 0u64 && !cfg.grave.ignored_death_types.is_empty() {
-        let msg_id: str = damage_type_msg_id(damage_type_hash)
+    if !cfg.grave.ignored_death_types.is_empty() && (damage_type_hash != 0u64 || !damage_msg_id.is_empty()) {
+        let msg_id: str = if !damage_msg_id.is_empty() {
+            damage_msg_id.clone()
+        } else {
+            damage_type_msg_id(damage_type_hash)
+        }
+        let fallback_id: str = if damage_type_hash != 0u64 { damage_type_msg_id(damage_type_hash) } else { "" }
         for i in 0u64..cfg.grave.ignored_death_types.len() {
             let entry: str = cfg.grave.ignored_death_types[i]
             if !msg_id.is_empty() && entry == msg_id {
                 return false
             }
-            if content.canonical_parse_hash(entry) == damage_type_hash {
+            if !fallback_id.is_empty() && entry == fallback_id {
+                return false
+            }
+            if damage_type_hash != 0u64 && content.canonical_parse_hash(entry) == damage_type_hash {
                 return false
             }
         }
@@ -1393,7 +1436,7 @@ pub fn damage_type_msg_id(h: u64) -> str {
 }
 
 /// Formats a clean fallback death message from `damage_type_hash` and optional `attacker_name`
-/// (exact `CombatTracker.getDeathMessage()` / weapon name is tracked in `GAP-YIGD-02`).
+/// (used as fallback when `WorldRead.death_event_text` is inactive, e.g. in offline `SimHost` tests).
 pub fn format_death_message(player_name: str, damage_type_hash: u64, attacker_name: str) -> str {
     let p: str = if player_name.is_empty() { "Player" } else { player_name.clone() }
     let has_atk: bool = !attacker_name.is_empty()
@@ -1474,9 +1517,11 @@ pub fn format_random_spawn_nbt(
     looter_name: str,
     looter_uuid: Uuid128,
 ) -> str {
-    let on: str = if owner_name.is_empty() { "Steve" } else { owner_name.clone() }
+    let raw_on: str = if owner_name.is_empty() { "Steve" } else { owner_name.clone() }
+    let on: str = raw_on.replace("\\", "").replace("\"", "")
+    let ln: str = looter_name.replace("\\", "").replace("\"", "")
     let s1: str = template.replace(r"${owner.name}", on)
     let s2: str = s1.replace(r"${owner.uuid}", uuid_to_snbt_int_array(owner_uuid))
-    let s3: str = s2.replace(r"${looter.name}", looter_name)
+    let s3: str = s2.replace(r"${looter.name}", ln)
     s3.replace(r"${looter.uuid}", uuid_to_snbt_int_array(looter_uuid))
 }

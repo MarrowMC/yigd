@@ -309,10 +309,38 @@ pub fn facing_from_yaw(yaw_deg: f32) -> Facing {
 }
 
 /// Returns the canonical `yigd:grave[facing=...,waterlogged=...]` blockstate string.
-pub fn grave_state_name(f: Facing, waterlogged: bool) -> str {
+pub fn grave_state_name(f: Facing, waterlogged: bool, active: bool) -> str {
+    let ac: str = if active { "true" } else { "false" }
     let fnm: str = facing_name(f)
     let wl: str = if waterlogged { "true" } else { "false" }
-    "yigd:grave[facing=$fnm,waterlogged=$wl]"
+    "yigd:grave[active=$ac,facing=$fnm,waterlogged=$wl]"
+}
+
+/// Returns the first 8 hex characters of `u` for compact item tooltips.
+pub fn uuid_short(u: Uuid128) -> str {
+    let s: str = uuid_to_str(u)
+    if s.len() >= 8u64 { s[0u64..8u64].clone() } else { s }
+}
+
+/// Returns `ceil(v)` clamped safely to `i32` (zero allocation).
+@budget(max_heap_allocs: 0)
+pub fn ceil_i32(v: f64) -> i32 {
+    if !std.f64.is_finite(v) { return 0i32 }
+    if v <= -2147483648.0f64 { return -2147483648i32 }
+    if v >= 2147483647.0f64 { return 2147483647i32 }
+    let f: i32 = floor_i32(v)
+    if f.to_f64() < v && f < 2147483647i32 { f + 1i32 } else { f }
+}
+
+/// Client-side tracked `Gpu.set_block_materials` override for `adaptRenderer`.
+@derive(Copy, Eq)
+pub struct ClientMimicEntry {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Grave block coordinate.
+    pub pos: BlockCoord
+    /// Applied supporting `BlockState` ID (`0` when cleared).
+    pub under_sid: u32
 }
 
 /// Extracts `Facing` from a blockstate string containing `facing=<dir>`.
