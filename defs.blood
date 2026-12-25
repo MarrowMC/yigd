@@ -93,7 +93,7 @@ pub const TAG_GRAVE_INCOMPATIBLE: str = "yigd:grave_incompatible"
 /// Vanilla item tag for shovels (`#minecraft:shovels`).
 pub const TAG_SHOVELS: str = "minecraft:shovels"
 
-/// Enchantment tag `#yigd:soulbound` (queried when host publishes enchantment tags; see `GAP-YIGD-05`).
+/// Enchantment tag `#yigd:soulbound` (queried via `Data.tag_has` against `Registries.ENCHANTMENT` `MTAG`).
 pub const TAG_ENCH_SOULBOUND: str = "yigd:soulbound"
 
 /// Enchantment tag `#yigd:vanishing`.
@@ -155,7 +155,7 @@ pub const SCREEN_CONFIG: u16 = 0x594Au16
 
 /// Decorative/claimed/`onBreak` grave hardness matching upstream `GraveBlock.getDestroyProgress` (`0.8`).
 /// Unclaimed graves with `!onBreak` are protected via `on_block_break` veto (`Core.cancel_event()`);
-/// dynamic `-1.0` client-side destroy progress is tracked in `GAP-YIGD-04`.
+/// paired with `BLK_UNBREAKABLE_WHEN_ACTIVE` + `STATE_ACTIVE` for `0.0f` destroy progress when unclaimed.
 pub const GRAVE_HARDNESS: f32 = 0.8f32
 
 /// Grave blast resistance matching upstream `BlockBehaviour.Properties.of().strength(-1.0f, 3600000.0f)`.
@@ -508,8 +508,12 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
         min_tool_tier: 0u8
         tool_kind_mask: content.TOOL_PICKAXE
         render_layer: content.RENDER_CUTOUT
-        flags: content.BLK_WATERLOGGABLE | content.BLK_SUB_BOX_SHAPE
-        state_bits: content.STATE_FACING | content.STATE_WATERLOGGED
+        flags: content.BLK_WATERLOGGABLE
+            | content.BLK_SUB_BOX_SHAPE
+            | content.BLK_UNBREAKABLE_WHEN_ACTIVE
+            | content.BLK_BYPASS_SPAWN_PROTECTION
+            | content.BLK_PROTECT_FROM_END_PLATFORM
+        state_bits: content.STATE_FACING | content.STATE_WATERLOGGED | content.STATE_ACTIVE
         model_id: 0u32
         loot_table_id: 0u32
         map_color: GRAVE_MAP_COLOR
@@ -532,10 +536,16 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
     let bs: [content.QuarterBox; 4] = grave_boxes_south()
     let bw: [content.QuarterBox; 4] = grave_boxes_west()
     let be: [content.QuarterBox; 4] = grave_boxes_east()
+    // `MarrowBlock.stateKeyFor` packs `STATE_FACING` in bits 0..2 and `STATE_ACTIVE` in bit 3 (`8`).
+    let active_bit: u16 = 1u16 << 3u16
     set_grave_shape_all(mut pack, DIR_3D_NORTH, bn)
     set_grave_shape_all(mut pack, DIR_3D_SOUTH, bs)
     set_grave_shape_all(mut pack, DIR_3D_WEST, bw)
     set_grave_shape_all(mut pack, DIR_3D_EAST, be)
+    set_grave_shape_all(mut pack, DIR_3D_NORTH | active_bit, bn)
+    set_grave_shape_all(mut pack, DIR_3D_SOUTH | active_bit, bs)
+    set_grave_shape_all(mut pack, DIR_3D_WEST | active_bit, bw)
+    set_grave_shape_all(mut pack, DIR_3D_EAST | active_bit, be)
     set_grave_shape_all(mut pack, content.MSH2_STATE_DEFAULT, bn)
 
     // Append to vanilla `minecraft:functional_blocks` (matches upstream `ItemGroupEvents`).
@@ -586,6 +596,9 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
         VANILLA_NS,
         TAB_FUNCTIONAL_BLOCKS,
     )
+    let scroll_ex: content.ItemExtras = content.item_extras_empty()
+    scroll_ex.use_anim = content.USE_ANIM_BOW
+    let _: bool = pack.set_item_extras(RES_NS, PATH_DEATH_SCROLL, scroll_ex)
     pack.add_item_in_tab(
         RES_NS,
         PATH_GRAVE_KEY,

@@ -327,12 +327,12 @@ test "placement predicates, void/border clamp, and whitelist/blacklist" {
     let cfg: Config = config_default()
     let store: DeathInfoStore = death_store_new()
     let u1: Uuid128 = Uuid128 { hi: 1u64, lo: 2u64 }
-    assert allow_grave_generation(cfg, store, u1, "minecraft:overworld", 64i32, -64i32, 0u64, false)
+    assert allow_grave_generation(cfg, store, u1, "minecraft:overworld", 64i32, -64i32, 0u64, "", false)
     assert store_list_add(mut store, u1, "Alice")
-    assert !allow_grave_generation(cfg, store, u1, "minecraft:overworld", 64i32, -64i32, 0u64, false)
+    assert !allow_grave_generation(cfg, store, u1, "minecraft:overworld", 64i32, -64i32, 0u64, "", false)
     store.list_mode = .Whitelist
-    assert allow_grave_generation(cfg, store, u1, "minecraft:overworld", 64i32, -64i32, 0u64, false)
-    assert !allow_grave_generation(cfg, store, Uuid128 { hi: 9u64, lo: 9u64 }, "minecraft:overworld", 64i32, -64i32, 0u64, false)
+    assert allow_grave_generation(cfg, store, u1, "minecraft:overworld", 64i32, -64i32, 0u64, "", false)
+    assert !allow_grave_generation(cfg, store, Uuid128 { hi: 9u64, lo: 9u64 }, "minecraft:overworld", 64i32, -64i32, 0u64, "", false)
 }
 
 test "save/load BLAKE3 round-trip and corrupt/truncated rejection" {
@@ -648,4 +648,55 @@ test "content registration emits grave, 4-cardinal MSH2 shapes, scroll, and key"
     register_content(mut pack)
     let raw: Vec<u8> = pack.finish()
     assert raw.len() > 64u64
+}
+
+test "grave_shape JSON, world border bounds, msgId ignore, and SNBT sanitization" {
+    // Default 4-box shape round-trip.
+    let def_json: str = r#"{"elements":[{"from":[0,0,0],"to":[16,1,16]},{"from":[2,1,10],"to":[14,3,15]},{"from":[3,3,11],"to":[13,15,14]},{"from":[4,15,11],"to":[12,16,14]}]}"#
+    let .Some(def_boxes) = parse_grave_shape_json(def_json) else { assert false; return }
+    assert def_boxes.len() == 4u64
+    assert grave_shape_is_default(def_boxes.view_of())
+
+    // Custom 1-box shape is accepted and flagged non-default.
+    let .Some(cust) = parse_grave_shape_json(r#"{"elements":[{"from":[1,0,1],"to":[15,8,15]}]}"#) else { assert false; return }
+    assert cust.len() == 1u64
+    assert !grave_shape_is_default(cust.view_of())
+    assert cust[0u64].max_y == 0.5f32
+
+    // Malformed / empty / degenerate / out-of-range shapes fail closed.
+    assert parse_grave_shape_json(r#"{"elements":[]}"#).is_none()
+    assert parse_grave_shape_json(r#"{"elements":[{"from":[0,0,0],"to":[0,1,1]}]}"#).is_none()
+    assert parse_grave_shape_json(r#"{"elements":[{"from":[-32,0,0],"to":[16,16,16]}]}"#).is_none()
+    assert parse_grave_shape_json("not json").is_none()
+
+    // World border inclusive block conversion: [-5.0, 5.0) -> -5..=4.
+    let wb: marrow.WorldBorderInfo = marrow.world_border_default()
+    wb.center_x = 0.0f64; wb.center_z = 0.0f64; wb.size = 10.0f64
+    wb.min_x = -5.0f64; wb.max_x = 5.0f64; wb.min_z = -5.0f64; wb.max_z = 5.0f64
+    let bb: BorderBounds = border_bounds_from_info(wb)
+    assert bb.min_x == -5i32 && bb.max_x == 4i32
+    assert bb.min_z == -5i32 && bb.max_z == 4i32
+    assert border_contains(bb, BlockCoord { x: 4i32, y: 64i32, z: -5i32 })
+    assert !border_contains(bb, BlockCoord { x: 5i32, y: 64i32, z: 0i32 })
+    assert ceil_i32(-4.2f64) == -4i32
+    assert ceil_i32(4.2f64) == 5i32
+    assert ceil_i32(4.0f64) == 4i32
+
+    // Custom `DamageSource.getMsgId()` matching in `ignored_death_types`.
+    let cfg: Config = config_default()
+    cfg.grave.ignored_death_types.push("custom_laser")
+    let store: DeathInfoStore = death_store_new()
+    let u: Uuid128 = Uuid128 { hi: 0x1234_5678_9ABC_DEF0u64, lo: 1u64 }
+    assert !allow_grave_generation(cfg, store, u, "minecraft:overworld", 64i32, -64i32, 0u64, "custom_laser", false)
+    assert allow_grave_generation(cfg, store, u, "minecraft:overworld", 64i32, -64i32, 0u64, "fall", false)
+
+    // SNBT quote/backslash sanitization.
+    let snbt: str = format_random_spawn_nbt(r#"{CustomName:"${owner.name}",Tag:"${looter.name}"}"#, "Al\"ice\\", u, "Bo\"b", u)
+    assert !snbt.contains("Al\"ice")
+    assert snbt.contains("Alice") && snbt.contains("Bob")
+    assert marrow.snbt_lexical_bounds_ok(snbt)
+
+    // Compact UUID prefix and 3-arg blockstate name.
+    assert uuid_short(u) == "12345678"
+    assert grave_state_name(.North, false, true) == "yigd:grave[active=true,facing=north,waterlogged=false]"
 }

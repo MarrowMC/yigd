@@ -391,48 +391,33 @@ priv fn draw_overview_slot(
         }
     }
     if !stored_is_empty(gi.stack) && marrow.Ui.hit_test(r) {
-        let disp: str = read_item_text_str(gi.stack.item_hash, cmid, marrow.ITEM_TEXT_DISPLAY_NAME, 0u32)
-        let title: str = if !disp.is_empty() {
-            disp
-        } else {
-            let cn: str = read_item_text_str(gi.stack.item_hash, cmid, marrow.ITEM_TEXT_CUSTOM_NAME, 0u32)
-            if !cn.is_empty() { cn } else { "Item" }
-        }
-        ui.tip_title = move title
-        ui.tip_lines.clear()
-        if gi.stack.count > 1u32 {
-            let c: u32 = gi.stack.count
-            ui.tip_lines.push("Count: $c")
-        }
-        if gi.stack.max_damage > 0u32 && gi.stack.damage > 0u32 {
+        if !fill_vanilla_item_tooltip(mut ui, gi.stack.item_hash, cmid) {
+            let disp: str = read_item_text_str(gi.stack.item_hash, cmid, marrow.ITEM_TEXT_DISPLAY_NAME, 0u32)
+            let title: str = if !disp.is_empty() {
+                disp
+            } else {
+                let cn: str = read_item_text_str(gi.stack.item_hash, cmid, marrow.ITEM_TEXT_CUSTOM_NAME, 0u32)
+                if !cn.is_empty() { cn } else { "Item" }
+            }
+            ui.tip_title = move title
+            ui.tip_lines.clear()
+            if gi.stack.count > 1u32 {
+                let c: u32 = gi.stack.count
+                ui.tip_lines.push("Count: $c")
+            }
+            if gi.stack.max_damage > 0u32 && gi.stack.damage > 0u32 {
+                let rem: u32 = if gi.stack.damage >= gi.stack.max_damage { 0u32 } else { gi.stack.max_damage - gi.stack.damage }
+                let mx: u32 = gi.stack.max_damage
+                ui.tip_lines.push("Durability: $rem / $mx")
+            }
+            if (gi.stack.flags & SF_SOULBOUND) != 0u16 { ui.tip_lines.push("Soulbound") }
+            if (gi.stack.flags & SF_VANISHING) != 0u16 { ui.tip_lines.push("Curse of Vanishing") }
+            if (gi.stack.flags & SF_BINDING) != 0u16 { ui.tip_lines.push("Curse of Binding") }
+            if (gi.stack.flags & SF_CONTAINER) != 0u16 { ui.tip_lines.push("Contains items") }
+        } else if gi.stack.max_damage > 0u32 && gi.stack.damage > 0u32 {
             let rem: u32 = if gi.stack.damage >= gi.stack.max_damage { 0u32 } else { gi.stack.max_damage - gi.stack.damage }
             let mx: u32 = gi.stack.max_damage
             ui.tip_lines.push("Durability: $rem / $mx")
-        }
-        if (gi.stack.flags & SF_SOULBOUND) != 0u16 {
-            ui.tip_lines.push("Soulbound")
-        }
-        if (gi.stack.flags & SF_VANISHING) != 0u16 {
-            ui.tip_lines.push("Curse of Vanishing")
-        }
-        if (gi.stack.flags & SF_BINDING) != 0u16 {
-            ui.tip_lines.push("Curse of Binding")
-        }
-        if (gi.stack.flags & SF_CONTAINER) != 0u16 {
-            ui.tip_lines.push("Contains items")
-        }
-        if marrow.WorldRead.item_details_for(gi.stack.item_hash, cmid) is .Some(det) {
-            let lc: u32 = if det.lore_lines > 4u32 { 4u32 } else { det.lore_lines }
-            let li: u32 = 0u32
-            while li < lc {
-                let ln: str = read_item_text_str(gi.stack.item_hash, cmid, marrow.ITEM_TEXT_LORE, li)
-                if !ln.is_empty() { ui.tip_lines.push(move ln) }
-                li += 1u32
-            }
-            if det.enchant_count > 0u32 {
-                let ec: u32 = det.enchant_count
-                ui.tip_lines.push("Enchantments: $ec")
-            }
         }
         if gi.drop_rule != .PutInGrave {
             let rn: str = drop_rule_name(gi.drop_rule)
@@ -441,6 +426,81 @@ priv fn draw_overview_slot(
     }
 }
 
+priv fn strip_section_codes(s: str) -> str {
+    let raw: [u8] = s
+    let has_sec: bool = false
+    let k: u64 = 0u64
+    while k + 1u64 < raw.len() {
+        if raw[k] == 0xC2u8 && raw[k + 1u64] == 0xA7u8 {
+            has_sec = true
+            break
+        }
+        k += 1u64
+    }
+    if !has_sec {
+        return s.clone()
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        // UTF-8 for U+00A7 (section sign) is 0xC2 0xA7.
+        if raw[i] == 0xC2u8 && i + 1u64 < raw.len() && raw[i + 1u64] == 0xA7u8 {
+            i += 2u64
+            if i < raw.len() {
+                i += 1u64
+            }
+            continue
+        }
+        out.push(raw[i])
+        i += 1u64
+    }
+    match (try std.text.from_utf8_slice(out.view_of())) {
+        .Ok(t) => t,
+        .Err(_) => s.clone(),
+    }
+}
+
+priv fn fill_vanilla_item_tooltip(mut ui: ClientUiState, item_hash: u64, meta_id: u32) -> bool needs { marrow.Ui } {
+    let buf: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let sl: [u8] = buf.items.slice_mut(0u64, 2048u64)
+    let n: i64 = marrow.Ui.item_tooltip_lines(item_hash, meta_id, mut sl)
+    if n <= 4i64 {
+        return false
+    }
+    let avail: u64 = if n.to_u64() > 2048u64 { 2048u64 } else { n.to_u64() }
+    let src: [u8] = buf.view_of()[0u64..avail]
+    let .Some((cnt, _flags)) = marrow.decode_tooltip_lines_header(src) else {
+        return false
+    }
+    if cnt == 0u16 {
+        return false
+    }
+    let off: u64 = 4u64
+    let seen: u32 = 0u32
+    let max_lines: u32 = if cnt.to_u32() > 16u32 { 16u32 } else { cnt.to_u32() }
+    let got_title: bool = false
+    ui.tip_lines.clear()
+    while seen < max_lines {
+        let .Some((sp, next_off)) = marrow.decode_tooltip_line_at(src, off) else {
+            break
+        }
+        off = next_off
+        seen += 1u32
+        let slice: [u8] = src[sp.text_off..(sp.text_off + sp.text_len)]
+        if (try std.text.from_utf8_slice(slice)) is .Ok(raw_line) {
+            let clean: str = strip_section_codes(raw_line)
+            if !got_title {
+                if !clean.is_empty() {
+                    ui.tip_title = move clean
+                    got_title = true
+                }
+            } else if !clean.is_empty() {
+                ui.tip_lines.push(move clean)
+            }
+        }
+    }
+    got_title
+}
 priv fn draw_overview_screen(
     th: kit_vanilla.VanillaTheme,
     mut ui: ClientUiState,
@@ -1018,7 +1078,7 @@ priv fn draw_config_screen(
     let rows_in_tab: u32 = if ui.cfg_tab == 0u32 { 27u32 }
         else if ui.cfg_tab == 1u32 { 13u32 }
         else if ui.cfg_tab == 2u32 { 6u32 }
-        else if ui.cfg_tab == 3u32 { 19u32 }
+        else if ui.cfg_tab == 3u32 { 21u32 }
         else if ui.cfg_tab == 4u32 { 6u32 }
         else { 12u32 }
 
@@ -1126,10 +1186,12 @@ priv fn draw_config_screen(
                 .ViewContents => .RestoreContents, .RestoreContents => .TeleportToLocation, .TeleportToLocation => .ViewContents,
             }
         }
-        ui.cfg_draft.extra.grave_compass.receive_on_respawn = cfg_bool_row(th, "ce_cp", "Compass on Respawn", ui.cfg_draft.extra.grave_compass.receive_on_respawn, inner, 15u32, nsy)
-        ui.cfg_draft.extra.grave_compass.consume_on_use = cfg_bool_row(th, "ce_cc", "Compass Consume on Use", ui.cfg_draft.extra.grave_compass.consume_on_use, inner, 16u32, nsy)
-        ui.cfg_draft.extra.grave_compass.delete_when_unlinked = cfg_bool_row(th, "ce_cd", "Delete Unlinked Compass", ui.cfg_draft.extra.grave_compass.delete_when_unlinked, inner, 17u32, nsy)
-        if cfg_cycle_row(th, "ce_ct", "Compass Closest Mode", compass_target_name(ui.cfg_draft.extra.grave_compass.point_to_closest), inner, 18u32, nsy) {
+        ui.cfg_draft.extra.death_scroll.use_time = cfg_step_row(th, "ce_st", "Scroll Charge (ticks)", ui.cfg_draft.extra.death_scroll.use_time, 0i32, 200i32, 5i32, inner, 15u32, nsy)
+        ui.cfg_draft.extra.death_scroll.use_cooldown = cfg_step_row(th, "ce_sd", "Scroll Cooldown (ticks)", ui.cfg_draft.extra.death_scroll.use_cooldown, 0i32, 600i32, 20i32, inner, 16u32, nsy)
+        ui.cfg_draft.extra.grave_compass.receive_on_respawn = cfg_bool_row(th, "ce_cp", "Compass on Respawn", ui.cfg_draft.extra.grave_compass.receive_on_respawn, inner, 17u32, nsy)
+        ui.cfg_draft.extra.grave_compass.consume_on_use = cfg_bool_row(th, "ce_cc", "Compass Consume on Use", ui.cfg_draft.extra.grave_compass.consume_on_use, inner, 18u32, nsy)
+        ui.cfg_draft.extra.grave_compass.delete_when_unlinked = cfg_bool_row(th, "ce_cd", "Delete Unlinked Compass", ui.cfg_draft.extra.grave_compass.delete_when_unlinked, inner, 19u32, nsy)
+        if cfg_cycle_row(th, "ce_ct", "Compass Closest Mode", compass_target_name(ui.cfg_draft.extra.grave_compass.point_to_closest), inner, 20u32, nsy) {
             ui.cfg_draft.extra.grave_compass.point_to_closest = match ui.cfg_draft.extra.grave_compass.point_to_closest {
                 .Disabled => .Player, .Player => .All, .All => .Disabled,
             }
