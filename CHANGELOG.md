@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-26 v0.0.2
+
+Compatibility and packaging update for Marrow `v0.3.9` on Minecraft `26.4.1`.
+
+### Highlights
+
+- **Automatic common tags:** Declares `include_c_tags: true` in `marrow.blood` so Marrow automatically bundles its 320 seeded `c:*` tags without requiring `--include-c-tags` at fuse time, while keeping `yigd:grave` in `#c:unbreakable`.
+- **Marrow `v0.3.9` readiness and fuzz verification:** Bumps the minimum SDK requirement to `^0.3.8` and verifies item conservation and fault-injection safety with `marrow fuzz`.
+
+### Packaging and Compatibility
+
+#### Improvements
+
+- Added `include_c_tags: true` to `marrow.blood` and kept `data/c/tags/block/unbreakable.json` (`replace: false`) so `yigd:grave` stays registered under `#c:unbreakable`.
+- Updated `sdk` from `^0.3.7` to `^0.3.8` for Marrow `v0.3.8` / `v0.3.9` compatibility.
+- Confirmed `MCAT` metadata, `icon`, and `SCREEN_EVENT_OPEN_CONFIG` remain intact, and verified zero raw `MeshInstance.light_mat` usage.
+
 ## 2026-12-25 v0.0.1
 
 Initial unofficial Marrow port of You're in Grave Danger `2.4.18` (`B1n-ry/Youre-in-grave-danger@91d2bd9e`, MIT) for standalone vanilla Minecraft `26.4.1`. Requires Marrow `v0.3.8+` (post-`v0.3.7` `main` `94aee11e+`, `SDK_SCHEMA_HASH = 0x64A2ADAA27C2D0CB`).
